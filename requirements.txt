@@ -1,0 +1,36 @@
+boto3
+s3fs>=2024.3.0
+zarr>=2.14.2,<3.0.0
+numcodecs<0.16.0
+adlfs
+python-dotenv
+xarray>=2024.7.0,<=2024.09.0
+# The base image's osgeo bindings (used by smap_pipeline) are built against
+# Ubuntu 24.04's numpy 1.26; numpy 2.x in the venv shadows it and breaks the
+# ABI with 'numpy.core.multiarray failed to import'.
+numpy<2
+rioxarray
+geopandas
+cdsapi
+requests
+netCDF4
+shapely
+earthengine-api
+geemap>=0.35   # geojson_to_ee lives in geemap.coreutils from 0.35
+geedim         # tiled downloads for exports over the 48MB getDownloadURL cap
+rasterio
+rasterstats
+beautifulsoup4
+pandas
+tqdm
+GDAL
+google-api-python-client
+google-auth
+azure-storage-blob
+cfgrib
+eccodes
+fsspec>=2024.3.0
+statsmodels
+
+# certificate store refresh
+certifi>=2026.10.19

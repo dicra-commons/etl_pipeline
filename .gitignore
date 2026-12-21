@@ -1,0 +1,43 @@
+# Credentials
+.env
+*.json
+
+# Temp data directories
+era5_data/
+era5_output/
+lst_data/
+lst_output/
+sentinel5p_data/
+sentinel5p_output/
+raw_data/
+processed/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+env/
+venv/
+
+# Logs
+logs/*.log
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
+
+
+# infra
+infra/.dashboard-token
+infra/env.local
+infra/gee-service-account.json
+infra/dashboard.zip
+
+
+# Credentials handed out by infra/grant-team-access.sh - never commit these
+team-credentials/

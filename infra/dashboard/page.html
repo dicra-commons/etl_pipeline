@@ -1,0 +1,2121 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DiCRA · pipeline control</title>
+<meta name="robots" content="noindex,nofollow">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236d3ce8'/%3E%3Cpath d='M8 21c4-9 12-9 16 0' stroke='%23ffffff' stroke-width='2.6' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='11' r='2.6' fill='%23c4b5fd'/%3E%3C/svg%3E">
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<style>
+  :root{
+    /* Light violet product surface: white cards floating on a lavender-tinted
+       ground, one saturated violet for action, soft violet-cast shadows for
+       depth. Shadows are never neutral grey here - the tint is what makes the
+       cards read as lifted rather than outlined. */
+    --bg:#f4f3fa; --panel:#ffffff; --panel2:#faf9fe; --line:#e9e6f4;
+    --hover:#f4f1fe;
+    --fg:#1b1832; --dim:#6b6786; --faint:#9d99b4;
+    --accent:#6d3ce8; --accent2:#a78bfa; --accent-ink:#ffffff;
+    --ok:#15a34a; --run:#e8930c; --fail:#e11d48; --idle:#a9a5bd;
+    --violet-50:#f5f2ff; --violet-100:#ede7fe;
+    /* Depth is three fixed elevations rather than ad-hoc shadows, so surfaces
+       stay in a consistent stack however they are nested. */
+    --sh1:0 1px 2px rgba(70,44,140,.07);
+    --sh2:0 4px 16px -3px rgba(70,44,140,.12), 0 1px 3px rgba(70,44,140,.07);
+    --sh3:0 20px 44px -14px rgba(70,44,140,.26), 0 6px 16px -6px rgba(70,44,140,.13);
+    --glow:0 0 0 1px rgba(109,60,232,.3), 0 12px 34px -12px rgba(109,60,232,.42);
+    --ease:cubic-bezier(.22,.61,.36,1);
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  }
+  ::selection{background:rgba(109,60,232,.22)}
+  /* A faint dot grid and a horizon glow: enough to read as an instrument
+     surface, not so much that it competes with the data. */
+  body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;
+    background-image:radial-gradient(circle at 1px 1px, rgba(70,44,140,.055) 1px, transparent 0);
+    background-size:22px 22px}
+  /* Two slow, offset colour fields. They drift far too slowly to notice
+     directly, which is the point - the surface reads as alive, not animated. */
+  body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:
+      radial-gradient(58% 44% at 10% -6%, rgba(139,92,246,.20), transparent 62%),
+      radial-gradient(50% 38% at 94% 2%, rgba(96,165,250,.14), transparent 64%),
+      radial-gradient(66% 48% at 52% 106%, rgba(236,153,75,.10), transparent 62%);
+    animation:drift 34s ease-in-out infinite alternate}
+  @keyframes drift{
+    from{transform:translate3d(0,0,0) scale(1)}
+    to{transform:translate3d(0,-1.6%,0) scale(1.05)}}
+  @media (prefers-reduced-motion:reduce){
+    body::after{animation:none}
+    *{animation-duration:.001s !important;transition-duration:.001s !important}}
+  header,.shell,footer{position:relative;z-index:1}
+  *::-webkit-scrollbar{width:9px;height:9px}
+  *::-webkit-scrollbar-thumb{background:#d6d0ea;border-radius:5px}
+  *::-webkit-scrollbar-thumb:hover{background:#b9b0dd}
+  *::-webkit-scrollbar-track{background:transparent}
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 var(--sans);
+       -webkit-font-smoothing:antialiased;display:flex;flex-direction:column}
+  a{color:var(--accent);text-decoration:none}
+  button{font:inherit;cursor:pointer}
+
+  header{display:flex;align-items:center;gap:12px;padding:11px 18px;
+         border-bottom:1px solid var(--line);background:rgba(255,255,255,.82);
+         backdrop-filter:blur(8px);flex:0 0 auto;position:relative}
+  header::after{content:'';position:absolute;left:0;right:0;bottom:-1px;height:1px;
+    background:linear-gradient(90deg,transparent,rgba(109,60,232,.7) 22%,rgba(167,139,250,.55) 58%,transparent);
+    animation:sweep 9s ease-in-out infinite}
+  @keyframes sweep{0%,100%{opacity:.35}50%{opacity:.95}}
+  .wordmark{height:21px;width:auto;flex:0 0 auto}
+  .brand{font-weight:600;letter-spacing:.02em;font-size:14px;white-space:nowrap;
+         display:flex;align-items:baseline;gap:8px}
+  .brand b{font-weight:700;letter-spacing:-.01em}
+  .brand span{color:var(--faint);font:11px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase}
+  .pulse{width:7px;height:7px;border-radius:50%;background:var(--ok);
+         box-shadow:0 0 0 0 rgba(21,163,74,.55);animation:p 2s infinite;flex:0 0 auto}
+  @keyframes p{70%{box-shadow:0 0 0 8px rgba(21,163,74,0)}100%{box-shadow:0 0 0 0 rgba(21,163,74,0)}}
+  .meta{color:var(--faint);font:11px/1 var(--mono);display:flex;gap:14px;flex-wrap:wrap;margin-left:auto}
+
+  .shell{display:flex;flex:1;min-height:0}
+  nav{width:186px;flex:0 0 auto;border-right:1px solid var(--line);background:var(--panel2);
+      padding:10px 8px;display:flex;flex-direction:column;gap:3px;overflow:auto}
+  nav a{display:flex;align-items:center;gap:9px;padding:8px 11px;border-radius:7px;
+        color:var(--dim);font-size:13px;font-weight:500}
+  nav a:hover{background:var(--hover);color:var(--fg)}
+  nav a.sel{background:linear-gradient(100deg,var(--accent),#8b5cf6);
+    color:#fff;font-weight:600;box-shadow:0 6px 16px -6px rgba(109,60,232,.6)}
+  nav a.sel .ico{color:#fff;opacity:1}
+  nav a.sel:hover{background:linear-gradient(100deg,var(--accent),#8b5cf6);color:#fff}
+  td.num,th.num{font-variant-numeric:tabular-nums}
+  nav .ico{width:16px;text-align:center;opacity:.85}
+  nav .grp{color:var(--faint);font:600 10px/1 var(--sans);letter-spacing:.12em;
+           text-transform:uppercase;padding:14px 11px 6px}
+  main{flex:1;min-width:0;overflow:auto;padding:16px 18px 26px}
+
+  h2{margin:0 0 2px;font-size:20px;font-weight:600;letter-spacing:-.03em}
+  .sub{color:var(--faint);font:11px/1.5 var(--mono);margin-bottom:14px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;
+       overflow:hidden;box-shadow:var(--sh2)}
+  .phead{padding:11px 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;
+         flex-wrap:wrap;
+         gap:10px;font:600 11px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+  .spacer{flex:1}
+
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(272px,1fr));gap:14px;margin-bottom:20px}
+  /* Each pipeline gets a tinted glyph tile, so a card is identifiable before
+     any of its text is read. Hue is derived from the name, not assigned. */
+  .tile{width:34px;height:34px;border-radius:11px;flex:0 0 auto;display:grid;
+       place-items:center;font:700 14px/1 var(--sans);color:#fff;letter-spacing:-.02em;
+       background:linear-gradient(140deg, hsl(var(--h) 78% 62%), hsl(var(--h) 72% 48%));
+       box-shadow:0 5px 12px -4px hsl(var(--h) 70% 50% / .55)}
+  /* The one saturated surface on the page - the reference's hero tile. */
+  .feat{grid-column:span 1;position:relative;overflow:hidden;border-radius:18px;
+       padding:17px 19px;color:#fff;border:none;
+       background:linear-gradient(145deg,#7c3aed 0%,#6d28d9 46%,#4c1d95 100%);
+       box-shadow:0 18px 38px -14px rgba(76,29,149,.6)}
+  .feat::after{content:'';position:absolute;right:-38px;top:-46px;width:170px;height:170px;
+       border-radius:50%;background:radial-gradient(circle,rgba(255,255,255,.20),transparent 68%)}
+  .feat h3{margin:0;font:600 13px/1 var(--sans);letter-spacing:.02em;opacity:.9}
+  .feat .ring{display:flex;align-items:center;gap:15px;margin:15px 0 4px}
+  .feat .ring b{font:700 27px/1 var(--sans);letter-spacing:-.03em}
+  .feat .ring span{font:11px/1.5 var(--mono);opacity:.82}
+  .feat dl{display:grid;grid-template-columns:1fr 1fr;gap:9px 12px;margin:14px 0 0;
+       position:relative;z-index:1}
+  .feat dt{font:9px/1.5 var(--sans);letter-spacing:.11em;text-transform:uppercase;opacity:.7}
+  .feat dd{margin:0;font:600 13px/1.4 var(--mono)}
+  .card{position:relative;isolation:isolate;display:block;padding:0;overflow:hidden;
+       border-radius:18px;border:1px solid var(--line);color:inherit;
+       background:var(--panel);
+       box-shadow:var(--sh2);
+       transition:transform .32s var(--ease), box-shadow .32s var(--ease),
+                  border-color .32s var(--ease)}
+  /* The status colour is set per card as --c; everything tints off that. */
+  .card::before{content:'';position:absolute;inset:0;z-index:-1;opacity:.55;
+       background:radial-gradient(82% 60% at 50% -14%, color-mix(in srgb, var(--c) 14%, transparent), transparent 72%);
+       transition:opacity .32s var(--ease)}
+  /* A light sweeps across on hover. Purely a hover affordance, hidden otherwise. */
+  .card::after{content:'';position:absolute;top:0;left:-60%;width:45%;height:100%;
+       z-index:2;pointer-events:none;opacity:0;transform:skewX(-18deg);
+       background:linear-gradient(90deg,transparent,rgba(109,60,232,.07),transparent)}
+  .card:hover{transform:translateY(-5px);border-color:color-mix(in srgb, var(--c) 38%, var(--line));
+       box-shadow:var(--sh3), 0 16px 34px -16px color-mix(in srgb, var(--c) 55%, transparent)}
+  .card:hover::before{opacity:.95}
+  .card:hover::after{animation:sweep .75s var(--ease)}
+  .card:active{transform:translateY(-1px)}
+  @keyframes sweep{from{left:-60%;opacity:1} to{left:115%;opacity:0}}
+  .card .bar{position:absolute;left:0;top:0;bottom:0;width:4px;z-index:3;
+       background:linear-gradient(180deg, var(--c), color-mix(in srgb, var(--c) 45%, #ffffff))}
+  .card .pad{padding:15px 17px 16px 19px;position:relative;z-index:3}
+  .cardhead{display:flex;align-items:center;gap:9px}
+  .card h3{margin:0;font:650 15px/1 var(--sans);letter-spacing:-.015em;flex:1}
+  .card .shards{font:600 10px/1 var(--sans);color:var(--accent);letter-spacing:.06em;
+       text-transform:uppercase;background:var(--violet-100);border-radius:20px;padding:5px 9px}
+  /* Hero figure: the one number worth reading from across the room. */
+  .hero{display:flex;align-items:baseline;gap:10px;margin:13px 0 3px}
+  .hero .n{font:700 32px/1 var(--sans);letter-spacing:-.035em;color:var(--fg);
+       font-variant-numeric:tabular-nums}
+  .hero .cap{font:10px/1.4 var(--sans);letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:1px;margin-top:14px;
+       background:var(--line);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .grid2 div{background:var(--panel2);padding:9px 11px}
+  .grid2 span{display:block;font:9px/1.5 var(--sans);letter-spacing:.11em;
+       text-transform:uppercase;color:var(--faint)}
+  .grid2 b{display:block;font:500 12px/1.5 var(--mono);color:var(--fg);
+       white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .card .row{display:flex;justify-content:space-between;font:11px/1.75 var(--mono);color:var(--dim)}
+  .card .row b{color:var(--fg);font-weight:500}
+  .skey{display:flex;flex-wrap:wrap;gap:5px 22px;padding:11px 2px 2px;
+       font:11px/1.7 var(--mono);color:var(--faint)}
+  .skey b{font:600 10px var(--mono);letter-spacing:.04em;margin-right:6px}
+  .prms{display:flex;flex-wrap:wrap;gap:4px;max-width:340px}
+  .prm{display:inline-flex;gap:5px;align-items:baseline;background:var(--violet-50);
+       border:1px solid var(--line);border-radius:7px;padding:2px 8px;
+       font:11px/1.7 var(--mono);color:var(--fg);white-space:nowrap}
+  .prm b{color:var(--faint);font-weight:400}
+  .prm.more{color:var(--faint);cursor:help}
+  .cronpick{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:11px var(--mono)}
+  .cronpick select,.cronpick input[type=time]{background:var(--panel);border:1px solid var(--line);
+       color:var(--fg);border-radius:8px;padding:6px 8px;font:12px var(--mono);outline:none}
+  .cronpick input[type=time]{width:auto;min-width:0}
+  .cronpick select{max-width:118px}
+  .cronpick select:focus,.cronpick input[type=time]:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(109,60,232,.15)}
+  .argrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:11px 14px}
+  .argf{display:flex;flex-direction:column;gap:5px}
+  .argf>span{font:10px/1.6 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+  .argf>em{font:11px/1.4 var(--mono);color:var(--faint);font-style:normal}
+  .argf input,.argf select{background:var(--panel);border:1px solid var(--line);color:var(--fg);
+       border-radius:9px;padding:8px 10px;font:12px var(--mono);outline:none;width:100%}
+  .argf input:focus,.argf select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(109,60,232,.15)}
+  .multi{display:flex;flex-wrap:wrap;gap:3px 11px;padding:6px 0}
+  .ghi{width:13px;height:13px;vertical-align:-2px;margin-right:4px}
+  .pill{display:inline-block;padding:3px 9px;border-radius:99px;
+       font:700 10px/1.5 var(--sans);letter-spacing:.05em;text-transform:uppercase}
+  .s-STARTING{color:#7c3aed;background:#ede9fe}
+  .s-RUNNING,.s-STARTING{animation:breathe 2.2s ease-in-out infinite}
+  @keyframes breathe{50%{opacity:.62}}
+  .s-SUCCESS{color:#15803d;background:#dcfce7}
+  .s-RUNNING{color:#b45309;background:#fef3c7}
+  .s-DEGRADED,.s-PARTIAL{color:#b45309;background:#fef3c7}
+  .s-FAILED,.s-TIMEOUT,.s-INCOMPLETE{color:#be123c;background:#ffe4e6}
+  .s-NONE{color:#64748b;background:#eef2f6}
+  table{width:100%;border-collapse:collapse;font:12px/1.6 var(--mono)}
+  th.num{text-align:right}
+  th{position:sticky;top:0;background:var(--violet-50);text-align:left;padding:9px 14px;
+     font:600 10px/1.4 var(--sans);letter-spacing:.09em;text-transform:uppercase;
+     color:var(--dim);border-bottom:1px solid var(--line);cursor:pointer;user-select:none;white-space:nowrap}
+  th:hover{color:var(--fg)}
+  th .ar{opacity:.45;font-size:9px}
+  td{padding:8px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+  tbody tr{transition:background .16s var(--ease)}
+  tr.click{cursor:pointer}
+  tr.click:hover td{background:var(--violet-50)}
+  tr.click:hover td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  .muted{color:var(--faint)}
+
+  input[type=search],input[type=text],input[type=datetime-local],select{
+      background:var(--panel2);border:1px solid var(--line);color:var(--fg);
+      border-radius:3px;padding:6px 10px;font:12px var(--mono);outline:none}
+  input[type=datetime-local]::-webkit-calendar-picker-indicator{filter:invert(.6)}
+  input:focus,select:focus{border-color:var(--accent)}
+  .btn{background:var(--panel);
+       border:1px solid var(--line);color:var(--fg);box-shadow:var(--sh1);
+       transition:border-color .2s var(--ease), color .2s var(--ease),
+                  box-shadow .2s var(--ease), transform .12s var(--ease);
+       border-radius:9px;padding:7px 14px;font:600 12px var(--sans);transition:.12s}
+  .btn:hover{border-color:var(--accent);color:var(--accent);background:var(--violet-50);
+       box-shadow:0 4px 14px -5px rgba(109,60,232,.45)}
+  .btn:active{transform:translateY(1px)}
+  .btn.primary{background:linear-gradient(135deg,#7c3aed,#6d3ce8 60%,#5b21b6);
+       border-color:transparent;color:#fff;font-weight:600;
+       box-shadow:0 6px 18px -6px rgba(109,60,232,.65)}
+  .btn.primary:hover{filter:brightness(1.07);color:#fff;background:linear-gradient(135deg,#8b5cf6,#7c3aed 60%,#6d28d9);
+       box-shadow:0 10px 26px -8px rgba(109,60,232,.75)}
+  .btn:disabled{opacity:.45;cursor:default}
+  .chip{border:1px solid var(--line);border-radius:20px;padding:4px 11px;font:11px var(--mono);
+       transition:border-color .2s var(--ease), color .2s var(--ease), background .2s var(--ease);
+        color:var(--dim);cursor:pointer;background:transparent}
+  .chip:hover{border-color:var(--accent);color:var(--accent);background:var(--violet-50)}
+  .chip.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  label.tog{display:flex;align-items:center;gap:6px;font:11px var(--mono);color:var(--dim);
+       cursor:pointer;white-space:nowrap}
+  label.tog input{accent-color:var(--accent)}
+  /* The log controls travel as one group: when the header runs out of room
+     the group drops under the run name, and only then wraps inside itself.
+     Nothing in it shrinks, so no label breaks in the middle. */
+  .logbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+  .logbar > *{flex:none}
+  .logbar a, .logbar span{white-space:nowrap}
+  .logbar a{font:11px var(--mono)}
+  #logtitle{min-width:0;overflow-wrap:anywhere;line-height:1.35}
+
+  /* The log keeps a tinted ground so dense monospace does not glare on white. */
+  #log{font:12px/1.62 var(--mono);padding:12px 15px;white-space:pre-wrap;word-break:break-word;
+       overflow:auto;height:100%;min-height:0;background:var(--violet-50);color:#2c2846}
+  #log .ln{display:flex;gap:12px}
+  #log .ts{color:var(--faint);flex:0 0 62px;user-select:none}
+  #log .m{flex:1}
+  .lv-ERROR .m{color:#be123c;font-weight:500} .lv-WARN .m{color:#b45309}
+  .lv-OK .m{color:#15803d;font-weight:600} .lv-STEP .m{color:var(--accent);font-weight:500}
+
+  .empty{padding:30px;text-align:center;color:var(--faint);font:12px var(--mono)}
+  /* Newest on the right, and a per-bar cap so a pipeline with two runs shows two
+     bars rather than two slabs filling the card. */
+  .spark{display:flex;align-items:flex-end;justify-content:flex-end;
+       gap:4px;height:44px;margin-top:15px}
+  .spark i{flex:1 1 0;min-width:4px;border-radius:99px;opacity:.9;
+       transform-origin:bottom;
+       transition:opacity .2s var(--ease), transform .2s var(--ease), filter .2s var(--ease)}
+  .spark i.gh{height:22%;background:#e8e3fa;opacity:1;pointer-events:none}
+  .spark:hover i{opacity:.4}
+  .spark:hover i.gh{opacity:1}
+  .spark i:hover{opacity:1;transform:scaleY(1.08);filter:saturate(1.25)}
+  .bignum{font:700 27px/1.1 var(--sans);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+  .cov{display:inline-block;height:7px;border-radius:99px;background:var(--line);
+       width:88px;overflow:hidden;vertical-align:middle;margin-right:7px}
+  .cov i{display:block;height:100%}
+  /* Month timeline: one cell per month, labelled, filled by completeness.
+     A gap in the run of cells is the thing you are looking for. */
+  .months{display:flex;gap:4px}
+  .mo{width:46px;border:1px solid var(--line);border-radius:8px;overflow:hidden;
+      text-align:center;background:var(--panel2)}
+  .mo .lbl{display:block;font:9px/1.7 var(--sans);letter-spacing:.06em;
+      text-transform:uppercase;color:var(--faint)}
+  .mo .cnt{display:block;font:600 11px/1.5 var(--mono);color:var(--fg)}
+  .mo .fill{display:block;height:3px;background:var(--line)}
+  .mo.miss .cnt{color:var(--faint)}
+  .spin{display:inline-block;width:9px;height:9px;border:2px solid var(--line);
+        border-top-color:var(--accent);border-radius:50%;animation:sp .7s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .lstate{font:10px/1.6 var(--mono);letter-spacing:.04em}
+  #map{width:100%;height:calc(100vh - 250px);min-height:340px;border-radius:14px;overflow:hidden}
+  .maplibregl-popup-content{background:#fff;color:var(--fg);font:12px var(--mono);border-radius:10px;box-shadow:var(--sh2)}
+  .split{display:grid;grid-template-columns:300px 1fr;gap:12px;height:calc(100vh - 190px);min-height:380px}
+  .split > .panel{display:flex;flex-direction:column;min-height:0}
+  .scroll{overflow:auto;flex:1;min-height:0}
+  .run{padding:10px 14px;border-bottom:1px solid var(--line);cursor:pointer;
+       font:11px/1.5 var(--mono);display:flex;flex-direction:column;gap:3px}
+  .run:hover{background:var(--hover)}
+  .run.sel{background:var(--violet-100);box-shadow:inset 3px 0 0 var(--accent)}
+  aside#drawer{width:430px;flex:0 0 auto;border-left:1px solid var(--line);
+       background:var(--panel);display:flex;flex-direction:column;min-height:0;
+       transition:width .18s ease}
+  aside#drawer.closed{width:0;border-left:none;overflow:hidden}
+  #d-layers{max-height:190px;overflow:auto;flex:0 0 auto}
+  #map{flex:1;min-height:260px}
+  footer{display:flex;align-items:center;gap:9px;padding:8px 18px;flex:0 0 auto;
+     border-top:1px solid var(--line);background:var(--panel2);
+     color:var(--faint);font:11px/1 var(--mono);flex-wrap:wrap}
+  footer a{color:var(--dim);text-decoration:none}
+  footer a:hover{color:var(--accent)}
+  footer .sep{opacity:.4}
+  footer .plogo{width:auto;opacity:.62;transition:opacity .12s;vertical-align:middle}
+  footer a:hover .plogo{opacity:1}
+  /* Toasts and dialog: square, monospace, colour carried on a left rail -
+     the same language as the rest of the console. */
+  #toasts{position:fixed;left:18px;bottom:56px;z-index:40;display:flex;
+       flex-direction:column-reverse;gap:8px;max-width:400px}
+  .toast{display:flex;align-items:flex-start;gap:10px;background:var(--panel);
+       border:1px solid var(--line);border-left:3px solid var(--dim);
+       border-radius:12px;padding:11px 14px;font:12px/1.5 var(--mono);
+       color:var(--fg);box-shadow:var(--sh3);
+       animation:tin .16s ease-out}
+  @keyframes tin{from{opacity:0;transform:translateY(6px)}}
+  .toast.out{opacity:0;transform:translateY(6px);transition:.2s}
+  .toast.loading{border-left-color:var(--accent)}
+  .toast.ok{border-left-color:var(--ok)}
+  .toast.err{border-left-color:var(--fail)}
+  .toast .ico{flex:0 0 auto;width:12px;text-align:center;margin-top:1px}
+  .toast .body{flex:1;min-width:0}
+  .toast .sub2{color:var(--faint);font-size:11px;margin-top:3px;word-break:break-word}
+  .toast .x{color:var(--faint);cursor:pointer;flex:0 0 auto}
+  .toast .x:hover{color:var(--fg)}
+
+  #modal{position:fixed;inset:0;z-index:50;background:rgba(27,24,50,.42);backdrop-filter:blur(3px);
+       display:none;align-items:center;justify-content:center;padding:22px}
+  #modal.on{display:flex}
+  .dlg{background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:var(--sh3);
+       width:100%;max-width:466px;overflow:hidden}
+  .dlg h4{margin:0;padding:14px 17px;border-bottom:1px solid var(--line);
+       font:600 13px/1.3 var(--sans);letter-spacing:-.01em}
+  .dlg .body{padding:15px 17px;font:12px/1.7 var(--mono);color:var(--dim)}
+  .dlg dl{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;margin:0 0 13px}
+  .dlg dt{color:var(--faint);white-space:nowrap}
+  .dlg dd{margin:0;color:var(--fg);word-break:break-word}
+  .dlg ul{margin:0;padding-left:17px;color:var(--dim)}
+  .dlg li{margin:3px 0}
+  .dlg .warn{color:var(--run);border-left:2px solid var(--run);padding-left:10px;margin-top:12px}
+  .dlg .acts{display:flex;gap:8px;justify-content:flex-end;padding:13px 17px;
+       border-top:1px solid var(--line)}
+  .mapbtn{position:fixed;right:16px;bottom:56px;z-index:9;
+       background:linear-gradient(135deg,#7c3aed,#6d3ce8 60%,#5b21b6);
+       color:#fff;border:none;border-radius:22px;padding:11px 18px;font-weight:600;
+       box-shadow:0 10px 26px -8px rgba(109,60,232,.7)}
+  @media(max-width:860px){nav{width:54px}nav a span.tx,nav .grp{display:none}
+    .split{grid-template-columns:1fr;height:auto} aside#drawer{width:100%}}
+</style></head><body>
+
+<header>
+  <div class="pulse" id="pulse"></div>
+  <img src="?api=logo&name=dicra&ink=%231b1832" alt="DiCRA" class="wordmark">
+  <span class="brand"><span>pipeline control</span></span>
+  <div class="meta">
+    <span id="m-stack">-</span><span id="m-region">-</span>
+    <span id="m-clock">-</span><span id="m-tick">-</span>
+  </div>
+</header>
+
+<div class="shell">
+  <nav id="nav">
+    <div class="grp">Operations</div>
+    <a href="#/" data-r="/"><span class="ico">◉</span><span class="tx">Overview</span></a>
+    <a href="#/runs" data-r="/runs"><span class="ico">▤</span><span class="tx">Runs &amp; logs</span></a>
+    <a href="#/schedule" data-r="/schedule"><span class="ico">◷</span><span class="tx">Schedule</span></a>
+    <div class="grp">Data</div>
+    <a href="#/data" data-r="/data"><span class="ico">▦</span><span class="tx">Coverage</span></a>
+    <a href="#/browse" data-r="/browse"><span class="ico">▸</span><span class="tx">Storage browser</span></a>
+    <div class="grp">Platform</div>
+    <a href="#/stack" data-r="/stack"><span class="ico">▲</span><span class="tx">CloudFormation</span></a>
+    <a href="#/builds" data-r="/builds"><span class="ico">⚒</span><span class="tx">Image builds</span></a>
+  </nav>
+  <main id="view"><div class="empty">loading…</div></main>
+
+  <!-- The map lives outside #view so route re-renders never destroy its
+       container; a remounted MapLibre map loses its GL context and stops
+       painting. -->
+  <aside id="drawer" class="closed">
+    <div class="phead">Map <span class="muted" id="d-count"></span>
+      <div class="spacer"></div>
+      <a href="#" id="d-clear" style="text-transform:none;letter-spacing:0">clear</a>
+      <a href="#" id="d-close" style="text-transform:none;letter-spacing:0">close ✕</a>
+    </div>
+    <div id="d-layers"></div>
+    <div id="map"></div>
+    <div id="m-status" class="sub" style="padding:6px 12px;margin:0"></div>
+  </aside>
+</div>
+<button class="mapbtn" id="mapbtn">◍ Map</button>
+<div id="toasts"></div>
+<div id="modal"><div class="dlg">
+  <h4 id="dlg-title"></h4>
+  <div class="body" id="dlg-body"></div>
+  <div class="acts">
+    <button class="btn" id="dlg-no">Cancel</button>
+    <button class="btn primary" id="dlg-yes">Confirm</button>
+  </div>
+</div></div>
+<footer>
+  <span>Data in Climate Resilient Agriculture</span>
+  <span class="sep">·</span>
+  <a href="https://www.nabard.org" target="_blank" rel="noopener noreferrer" title="NABARD">
+    <img src="?api=logo&name=nabard&ink=%236b6786" alt="NABARD" class="plogo" style="height:20px"></a>
+  <a href="https://misteo.co" target="_blank" rel="noopener noreferrer" title="Misteo">
+    <img src="?api=logo&name=misteo&ink=%236b6786" alt="Misteo" class="plogo" style="height:11px"></a>
+  <span class="sep">·</span>
+  <a href="https://github.com/dicra-commons/etl_pipeline" target="_blank" rel="noopener noreferrer"
+     title="dicra-commons/etl_pipeline on GitHub"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.011.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.20 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>source</a>
+  <span class="spacer" style="flex:1"></span>
+  <span>&copy; <span id="yr"></span> DiCRA</span>
+  <a href="#" id="signout">sign out</a>
+</footer>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/pmtiles@3.2.0/dist/pmtiles.js"></script>
+<script src="https://unpkg.com/geotiff@2.1.3/dist-browser/geotiff.js"></script>
+<script>
+const TOKEN = new URLSearchParams(location.search).get('t') || '';
+const GH = 'https://github.com/dicra-commons/etl_pipeline';
+const PIPELINE_SRC = {
+  firms: ['modis_firms_fire_pipeline.py'],
+  thi:   ['gfs_thi_pipeline.py', 'era5_thi_pipeline.py'],
+};
+const srcFiles = n => PIPELINE_SRC[n] || [`${n}_pipeline.py`];
+const GHICON = `<svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.011.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.20 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>`;
+const api = p => fetch(`?${TOKEN ? 't=' + encodeURIComponent(TOKEN) + '&' : ''}${p}`,
+  {credentials: 'same-origin'}).then(r => {
+  if (!r.ok) throw new Error(r.status); return r.json();
+});
+
+let state = null, tick = 0, sort = {}, dataCache = null;
+let selRun = null, logToken = null, logLines = [], logTimer = null, logWindow = null;
+let logView = 'logs';   // the 2s poller repaints #log, so Files needs its own mode
+let filesLoadedFor = null, filesBusy = false;
+let buildStream = null, buildGroup = null, buildToken = null, buildLines = [];
+
+/* ---------- toasts & confirm ---------- */
+function toast(msg, kind = 'loading', sub) {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  const icon = k => k === 'loading' ? '<span class="spin"></span>' : k === 'ok' ? '✓' : '✕';
+  const paint = (m, k, s2) => {
+    el.className = `toast ${k}`;
+    el.innerHTML = `<span class="ico">${icon(k)}</span>
+      <span class="body">${esc(m)}${s2 ? `<div class="sub2">${esc(s2)}</div>` : ''}</span>
+      <span class="x">✕</span>`;
+    el.querySelector('.x').onclick = close;
+  };
+  const close = () => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+  };
+  paint(msg, kind, sub);
+  document.getElementById('toasts').appendChild(el);
+  return {
+    done(m, k = 'ok', s2) { paint(m, k, s2); if (k === 'ok') setTimeout(close, 6000); },
+    close,
+  };
+}
+
+/* Say plainly what is about to happen before it happens - how many tasks, which
+   month, and whether anything already in S3 gets overwritten. */
+function confirmRun({pipeline, period, shards, force, args, shard}) {
+  const now = new Date();
+  const m = period === 'current' ? now
+    : new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const month = m.toLocaleString(undefined, {month: 'long', year: 'numeric'});
+  const count = shard !== '' && shard != null ? 1 : shards;
+  const overridden = args && periodOverridden(pipeline);
+  const rows = [
+    ['pipeline', pipeline],
+    ['month', overridden ? 'set by the arguments below' : `${month} (${period})`],
+    ['tasks', shard !== '' && shard != null ? `1, shard ${shard} only` : `${shards} (every shard)`],
+  ];
+  if (args) rows.push(['arguments', args]);
+  const effects = [
+    `Launch ${count} Fargate task${count > 1 ? 's' : ''} on dicra-cluster.`,
+    force
+      ? 'Overwrite objects already in S3 for that month.'
+      : 'Skip objects that already exist; only missing ones are written.',
+    'Leave the schedule untouched.',
+  ];
+  document.getElementById('dlg-title').textContent =
+    `Run ${pipeline}, ${month}`;
+  document.getElementById('dlg-body').innerHTML =
+    `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+     <ul>${effects.map(e => `<li>${esc(e)}</li>`).join('')}</ul>
+     ${force ? '<div class="warn">Existing data for this month will be replaced. This cannot be undone.</div>' : ''}`;
+  const modal = document.getElementById('modal');
+  const yes = document.getElementById('dlg-yes'), no = document.getElementById('dlg-no');
+  yes.textContent = force ? 'Overwrite and run' : 'Run';
+  modal.classList.add('on');
+  return new Promise(res => {
+    const done = v => {
+      modal.classList.remove('on');
+      yes.onclick = no.onclick = modal.onclick = null;
+      document.removeEventListener('keydown', esckey);
+      res(v);
+    };
+    const esckey = e => { if (e.key === 'Escape') done(false); };
+    yes.onclick = () => done(true);
+    no.onclick = () => done(false);
+    modal.onclick = e => { if (e.target === modal) done(false); };
+    document.addEventListener('keydown', esckey);
+    yes.focus();
+  });
+}
+
+/* ---------- helpers ---------- */
+const pad = n => String(n).padStart(2, '0');
+const clock = ms => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const stamp = ms => ms ? new Date(ms).toLocaleString() : '-';
+function rel(ms, now) {
+  if (!ms) return '-';
+  let s = Math.round(Math.abs(now - ms) / 1000);
+  const fut = ms > now, pre = fut ? 'in ' : '', suf = fut ? '' : ' ago';
+  for (const [n, l] of [[86400,'d'],[3600,'h'],[60,'m']])
+    if (s >= n) return `${pre}${Math.floor(s/n)}${l}${suf}`;
+  return `${pre}${s}s${suf}`;
+}
+const dur = s => s == null ? '-' : s >= 3600 ? `${(s/3600).toFixed(1)}h` : s >= 60 ? `${Math.round(s/60)}m` : `${s}s`;
+const mb = b => b >= 1e9 ? `${(b/1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b/1e6).toFixed(1)} MB` : `${(b/1e3).toFixed(0)} KB`;
+const esc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+/* What each status actually means. Shown as a tooltip on every status pill and
+   spelled out in the key under the runs tables - "DEGRADED" and "INCOMPLETE"
+   tell you nothing on their own. */
+const STATUS_HELP = {
+  SUCCESS:   'Finished cleanly. Exit code 0 and no errors in the log.',
+  PARTIAL:   'The run reached the end and did its work, but lost some individual items along the way - usually a few state/index combinations out of hundreds. Not a crash. Open the logs, filter to errors only, and you will see exactly which ones to re-run.',
+  DEGRADED:  'Finished, but errors were logged. The pipelines catch a failure on one state and carry on, so the task exits 0 while some states were skipped. Open the logs and check which.',
+  FAILED:    'Stopped before reaching the end - it never logged its completion line, so the run died partway rather than losing a few items. This is the one worth dropping everything for.',
+  TIMEOUT:   'Killed for exceeding its own MAX_RUNTIME_SECONDS - see the Parameters column on the Schedule page. Partial output may already be in S3.',
+  INCOMPLETE:'The task vanished without writing its result line - killed for memory, stopped by hand, or a hard crash. Duration is unknown because it never reported one.',
+  RUNNING:   'In flight right now. ECS confirms the task is alive.',
+  STARTING:  'ECS has accepted the task; its log stream has not appeared yet.',
+  NONE:      'This pipeline has no runs in the retained window.',
+};
+const spill = st => `<span class="pill s-${st}" title="${esc(STATUS_HELP[st] || st)}">${
+  st === 'NONE' ? 'no runs' : st}</span>`;
+const statusKey = (...sts) => `<div class="skey">${sts.map(st =>
+  `<span title="${esc(STATUS_HELP[st])}"><b class="s-${st}">${st}</b> ${esc(
+    STATUS_HELP[st].split('.')[0])}</span>`).join('')}</div>`;
+
+/* Hashing names put smap at hue 73 and sentinel5p at 71 - indistinguishable.
+   Index into a ramp of separated hues instead: the pipeline order is fixed by
+   the PIPELINES env var, so a card keeps its colour between reloads. */
+const HUES = [262, 199, 152, 38, 330, 218, 96, 14];
+const hue = i => HUES[i % HUES.length];
+/* Two letters that actually differ: sentinel5p and sentinel2 both start "se",
+   so a trailing digit wins the second slot when the name has one. */
+const glyph = n => {
+  const d = n.match(/\d/);
+  return (n[0] + (d ? d[0] : n[1] || '')).toUpperCase();
+};
+const statusColor = st => st === 'SUCCESS' ? 'var(--ok)'
+  : st === 'STARTING' ? 'var(--accent)'
+  : (st === 'RUNNING' || st === 'DEGRADED' || st === 'PARTIAL') ? 'var(--run)'
+  : st === 'NONE' ? 'var(--idle)' : 'var(--fail)';
+function level(m) {
+  if (/DICRA_RESULT status=SUCCESS|BOOTSTRAP_OK|S3 uploaded/.test(m)) return 'OK';
+  if (/ERROR|Traceback|FATAL|FAILED|BOOTSTRAP_FATAL/i.test(m)) return 'ERROR';
+  if (/WARN/i.test(m)) return 'WARN';
+  if (/^(DICRA_|---|=====|STATE:|MONTH:|Shard )/.test(m) || /^\s*={5,}/.test(m)) return 'STEP';
+  return '';
+}
+/* Sortable tables: header cells carry data-k, rows are plain objects. */
+function table(id, cols, rows, opts = {}) {
+  const s = sort[id] || opts.default || {k: cols[0].k, dir: 1};
+  const col = cols.find(c => c.k === s.k) || cols[0];
+  const sorted = [...rows].sort((a, b) => {
+    const x = col.sortVal ? col.sortVal(a) : a[col.k], y = col.sortVal ? col.sortVal(b) : b[col.k];
+    return (x > y ? 1 : x < y ? -1 : 0) * s.dir;
+  });
+  const head = cols.map(c =>
+    `<th data-t="${id}" data-k="${c.k}" class="${c.num ? 'num' : ''}">${c.label}${s.k === c.k ? ` <span class="ar">${s.dir > 0 ? '▲' : '▼'}</span>` : ''}</th>`).join('');
+  const body = sorted.map((r, i) =>
+    `<tr class="${opts.onRow ? 'click' : ''}" data-i="${i}">${cols.map(c =>
+      `<td class="${c.num ? 'num' : ''}">${c.render ? c.render(r) : esc(r[c.k] ?? '')}</td>`).join('')}</tr>`).join('');
+  setTimeout(() => {
+    document.querySelectorAll(`th[data-t="${id}"]`).forEach(th => th.onclick = () => {
+      const k = th.dataset.k;
+      sort[id] = {k, dir: (sort[id] && sort[id].k === k) ? -sort[id].dir : 1};
+      render();
+    });
+    if (opts.onRow) document.querySelectorAll(`#${id} tr.click`).forEach(tr =>
+      tr.onclick = () => opts.onRow(sorted[+tr.dataset.i]));
+  }, 0);
+  return rows.length
+    ? `<div class="panel" id="${id}" style="overflow:auto;max-height:${opts.maxHeight || 'calc(100vh - 230px)'}">
+         <table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`
+    : `<div class="panel"><div class="empty">${opts.empty || 'nothing here'}</div></div>`;
+}
+
+/* Shards of one scheduled fire are separate tasks but a single logical run.
+   They execute in parallel, so the run's elapsed time is max(end) - min(start),
+   not the sum - the sum is total compute, which is reported separately. */
+function batches(runs, gapMs = 20 * 60000, expected = 0) {
+  // A task that was killed before writing its result marker is an abandoned
+  // run, not part of the next one. Left in, four killed tasks 21 minutes before
+  // a real 8-shard run turned it into "12 shards, 28.2h so far".
+  const live = r => r.status === 'RUNNING' || r.status === 'STARTING';
+  const real = runs.filter(r => r.started_ms && (r.duration_s != null || live(r)));
+  const dead = runs.filter(r => r.started_ms && r.duration_s == null && !live(r));
+  const sorted = [...real].sort((a, b) => a.started_ms - b.started_ms);
+  const out = [];
+  for (const r of sorted) {
+    const last = out[out.length - 1];
+    if (last && r.started_ms - last.first <= gapMs) last.runs.push(r);
+    else out.push({first: r.started_ms, runs: [r]});
+  }
+  const RANK = {FAILED: 5, TIMEOUT: 5, INCOMPLETE: 4, DEGRADED: 3, RUNNING: 2, STARTING: 2, SUCCESS: 1};
+  return out.map(b => {
+    const now = Date.now();
+    // a shard still going contributes the time it has been running so far
+    const ends = b.runs.map(r => r.duration_s != null
+      ? r.started_ms + r.duration_s * 1000 : now);
+    const done = b.runs.every(r => r.duration_s != null);
+    let worst = b.runs.reduce((a, r) => (RANK[r.status] || 0) > (RANK[a] || 0) ? r.status : a, 'SUCCESS');
+    if (expected && b.runs.length < expected && worst === 'SUCCESS') worst = 'DEGRADED';
+    return {
+      started_ms: b.first,
+      last_ms: Math.max(...b.runs.map(r => r.last_ms || 0)),
+      shards: b.runs.length,
+      expected: expected,
+      // one shard is a deliberate manual run, not a failed launch
+      short: expected ? (b.runs.length > 1 && b.runs.length < expected) : false,
+      status: worst,
+      errors: b.runs.reduce((a, r) => a + (r.errors || 0), 0),
+      // elapsed is wall clock for the batch; total is every shard added up
+      elapsed_s: Math.round((Math.max(...ends) - b.first) / 1000),
+      total_s: b.runs.reduce((a, r) => a + (r.duration_s != null
+        ? r.duration_s : Math.round((now - r.started_ms) / 1000)), 0),
+      done: done,
+      runs: b.runs,
+    };
+  }).concat(dead.map(r => ({
+    started_ms: r.started_ms, last_ms: r.last_ms, shards: 1, expected: expected,
+    short: true, status: r.status, errors: r.errors || 0,
+    elapsed_s: null, total_s: null, done: false, runs: [r],
+  }))).sort((a, b) => b.started_ms - a.started_ms);
+}
+
+/* ---------- routes ---------- */
+const routes = {};
+
+routes['/'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  const cards = state.pipelines.map((p, pi) => {
+    const st = p.latest ? p.latest.status : 'NONE';
+    const col = statusColor(st);
+    // batch view: shards of one fire are one logical run
+    // newest last, so the strip reads left-to-right like a timeline
+    const bs = batches(p.runs, undefined, p.expected_shards);
+    const latest = bs[0];
+    const hist = [...bs].reverse().slice(-14);
+    const peak = Math.max(1, ...hist.map(b => b.total_s || 0));
+    // A fixed number of slots, filled from the right. Without the empty ones a
+    // pipeline with two runs drew two lonely bars against 250px of nothing.
+    const SLOTS = 14;
+    const spark = hist.length
+      ? `<div class="spark">${
+          Array.from({length: Math.max(0, SLOTS - hist.length)}, () => '<i class="gh"></i>').join('')
+        }${hist.map(b => {
+          const h = Math.round(100 * Math.sqrt((b.total_s || 0) / peak));
+          return `<i style="height:${Math.max(9, h)}%;background:${statusColor(b.status)}"
+                    title="${stamp(b.started_ms)} · ${b.status} · ${b.shards} shard${b.shards > 1 ? 's' : ''} · total ${dur(b.total_s)} · elapsed ${dur(b.elapsed_s)}"></i>`;
+        }).join('')}</div>
+        <div class="row" style="color:var(--faint);font-size:10px;margin-top:6px"><span>${hist.length} recent run${hist.length === 1 ? '' : 's'}</span><span>peak ${dur(peak)}</span></div>`
+      : `<div class="spark">${Array.from({length: SLOTS}, () => '<i class="gh"></i>').join('')}</div>
+         <div class="row" style="color:var(--faint);font-size:10px;margin-top:6px"><span>no runs yet</span></div>`;
+    const shards = Math.max(1, ...p.runs.map(r => +(r.shard || '0/1').split('/')[1] || 1));
+    const errs = (p.latest && p.latest.errors) || 0;
+    return `<a class="card" href="#/p?name=${p.name}" style="--c:${col}">
+      <div class="bar"></div>
+      <div class="pad">
+        <div class="cardhead">
+          <span class="tile" style="--h:${hue(pi)}">${glyph(p.name)}</span>
+          <h3>${p.name}</h3>
+          <span class="shards">${shards > 1 ? shards + ' shards' : 'single'}</span>
+          ${spill(st)}</div>
+        <div class="hero">
+          <span class="n">${dur(latest && latest.elapsed_s)}</span>
+          <span class="cap">wall clock${latest && !latest.done ? ' · so far' : ''}</span>
+        </div>
+        ${spark}
+        <div class="grid2">
+          <div><span>last run</span><b>${rel(p.latest && p.latest.last_ms, state.now_ms)}</b></div>
+          <div><span>next run</span><b>${p.schedule.state === 'DISABLED' ? 'paused'
+            : rel(p.schedule.next_ms, state.now_ms)}</b></div>
+          <div><span>all shards</span><b>${dur(latest && latest.total_s)}</b></div>
+          <div><span>errors</span><b style="color:${errs ? 'var(--fail)' : 'var(--dim)'}">${errs}</b></div>
+        </div>
+      </div>
+    </a>`;
+  }).join('');
+
+  // Fleet summary as the one saturated tile, the way the reference leads with a
+  // single hero card among the white ones.
+  const ok = state.pipelines.filter(p => p.latest && p.latest.status === 'SUCCESS').length;
+  const tot = state.pipelines.length;
+  const pct = tot ? Math.round(100 * ok / tot) : 0;
+  const nexts = state.pipelines.map(p => p.schedule.next_ms).filter(Boolean).sort((a, b) => a - b);
+  const errAll = state.pipelines.reduce((a, p) => a + ((p.latest && p.latest.errors) || 0), 0);
+  const R = 26, C = 2 * Math.PI * R;
+  const feature = `<div class="feat">
+    <h3>Fleet health</h3>
+    <div class="ring">
+      <svg width="64" height="64" viewBox="0 0 64 64" style="flex:0 0 auto">
+        <defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#f9a8d4"/><stop offset=".55" stop-color="#fcd34d"/>
+          <stop offset="1" stop-color="#a7f3d0"/></linearGradient></defs>
+        <circle cx="32" cy="32" r="${R}" fill="none" stroke="rgba(255,255,255,.22)" stroke-width="7"/>
+        <circle cx="32" cy="32" r="${R}" fill="none" stroke="url(#rg)" stroke-width="7"
+                stroke-linecap="round" stroke-dasharray="${(C * pct / 100).toFixed(1)} ${C.toFixed(1)}"
+                transform="rotate(-90 32 32)"/>
+      </svg>
+      <div><b>${ok} of ${tot}</b><br><span>last run succeeded</span></div>
+    </div>
+    <dl>
+      <dt>next fire</dt><dd>${nexts.length ? rel(nexts[0], state.now_ms) : '-'}</dd>
+      <dt>runs held</dt><dd>${state.pipelines.reduce((a, p) => a + p.runs.length, 0)}</dd>
+      <dt>errors</dt><dd>${errAll}</dd>
+      <dt>region</dt><dd>${esc((state.region || 'ap-south-1'))}</dd>
+    </dl></div>`;
+
+  const all = state.pipelines.flatMap(p => p.runs.map(r => ({...r, pipeline: p.name})));
+  const rows = all.sort((a, b) => b.last_ms - a.last_ms).slice(0, 12);
+
+  return `<h2>Overview</h2><div class="sub">${state.pipelines.length} pipelines · ${all.length} recent runs · ${state.log_group}</div>
+    <div class="cards">${feature}${cards}</div>
+    ${table('t-recent', [
+      {k:'last_ms', label:'When', render: r => `<span class="muted">${stamp(r.last_ms)}</span>`},
+      {k:'pipeline', label:'Pipeline', render: r => `<b>${r.pipeline}</b>${r.shard ? ` <span class="muted">shard ${r.shard}</span>` : ''}`},
+      {k:'status', label:'Status', render: r => spill(r.status)},
+      {k:'duration_s', label:'Duration', num:true, render: r => dur(r.duration_s)},
+      {k:'errors', label:'Errors', num:true, render: r => r.errors ? `<b style="color:var(--fail)">${r.errors}</b>` : '0'},
+    ], rows, {default:{k:'last_ms',dir:-1}, maxHeight:'420px',
+       onRow: r => { location.hash = `#/runs?p=${r.pipeline}&s=${encodeURIComponent(r.stream)}`; }})}`;
+};
+
+routes['/runs'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  const pipe = q.get('p') || state.pipelines[0].name;
+  const p = state.pipelines.find(x => x.name === pipe) || state.pipelines[0];
+  const want = q.get('s');
+  if (want && want !== selRun) openRun(want);
+  else if (!selRun && p.runs.length) openRun(p.runs[0].stream);
+
+  const opts = state.pipelines.map(x =>
+    `<option value="${x.name}"${x.name === pipe ? ' selected' : ''}>${x.name}</option>`).join('');
+  const list = p.runs.map(r => `<div class="run ${r.stream === selRun ? 'sel' : ''}" data-s="${esc(r.stream)}">
+      <div>${spill(r.status)}${r.shard ? ` <span class="muted">shard ${r.shard}</span>` : ''}</div>
+      <div class="muted">${stamp(r.started_ms)}</div>
+      <div class="muted">${r.task} · ${dur(r.duration_s)}${r.errors ? ` · ${r.errors} err` : ''}</div>
+    </div>`).join('') || '<div class="empty">no runs</div>';
+
+  setTimeout(() => {
+    const sel = document.getElementById('pipe-sel');
+    if (sel) sel.onchange = () => { selRun = null; location.hash = `#/runs?p=${sel.value}`; };
+    document.querySelectorAll('.run').forEach(el => el.onclick = () => {
+      location.hash = `#/runs?p=${pipe}&s=${encodeURIComponent(el.dataset.s)}`;
+    });
+    const f = document.getElementById('logf'); if (f) f.oninput = paintLog;
+    const eo = document.getElementById('errsonly'); if (eo) eo.onchange = paintLog;
+    const tl = document.getElementById('tolatest');
+    if (tl) tl.onclick = e => { e.preventDefault(); jumpToLatest(); };
+    const lx = document.getElementById('logexport');
+    if (lx) lx.onclick = e => { e.preventDefault(); exportLog(); };
+    document.querySelectorAll('[data-win]').forEach(b => b.onclick = () => {
+      document.querySelectorAll('.chip').forEach(c => c.classList.remove('on'));
+      b.classList.add('on');
+      document.getElementById('t-range').style.display = 'none';
+      const mins = +b.dataset.win;
+      mins ? applyRelativeWindow(mins) : clearWindow();
+    });
+    const cst = document.getElementById('t-custom');
+    if (cst) cst.onclick = () => {
+      const r = document.getElementById('t-range');
+      r.style.display = r.style.display === 'none' ? 'flex' : 'none';
+    };
+    const tg = document.getElementById('t-go');
+    if (tg) tg.onclick = () => applyWindow();
+    const vl = document.getElementById('view-logs'), vf = document.getElementById('view-files');
+    if (vl) vl.onclick = () => setLogView('logs');
+    if (vf) vf.onclick = () => setLogView('files');
+    const fr = document.getElementById('files-reload');
+    if (fr) fr.onclick = e => { e.preventDefault(); showFiles(true); };
+    document.querySelectorAll('.filesonly').forEach(e =>
+      e.style.display = logView === 'files' ? '' : 'none');
+    paintLog();
+  }, 0);
+
+  return `<h2>Runs &amp; logs</h2><div class="sub">history comes from CloudWatch log streams, so it outlives ECS task retention</div>
+   <div class="split">
+     <div class="panel">
+       <div class="phead"><select id="pipe-sel">${opts}</select></div>
+       <div class="scroll">${list}</div>
+     </div>
+     <div class="panel">
+       <div class="phead"><span id="logtitle" style="text-transform:none;letter-spacing:0;font-family:var(--mono)">${esc(selRun || 'no run selected')}</span>
+         <div class="spacer"></div>
+         <div class="logbar">
+         <input type="search" id="logf" class="logonly" placeholder="filter…" style="width:150px">
+         <label class="tog logonly"><input type="checkbox" id="follow" checked> follow</label>
+         <label class="tog logonly"><input type="checkbox" id="errsonly"> errors only</label>
+         <a href="#" id="tolatest" class="logonly" title="jump to the newest output">&#8595; latest</a>
+         <a href="#" id="logexport" class="logonly" title="download exactly the lines shown, filters applied">export</a>
+         <button class="chip on" id="view-logs">logs</button>
+         <button class="chip" id="view-files">files</button>
+         <a href="#" id="files-reload" class="filesonly" title="re-read this run's output">refresh</a>
+         <span id="files-when" class="muted filesonly" style="font:11px var(--mono)"></span>
+         <span id="lines" class="muted"></span>
+         </div>
+       </div>
+       <div class="logonly" style="padding:7px 13px;border-bottom:1px solid var(--line);display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+         <span class="muted" style="font:10px var(--sans);letter-spacing:.1em;text-transform:uppercase">window</span>
+         <button class="chip on" data-win="0">all</button>
+         <button class="chip" data-win="5">5m</button>
+         <button class="chip" data-win="15">15m</button>
+         <button class="chip" data-win="60">1h</button>
+         <button class="chip" data-win="360">6h</button>
+         <button class="chip" data-win="1440">24h</button>
+         <button class="chip" id="t-custom">custom…</button>
+         <span id="t-info" class="muted" style="font:11px var(--mono)"></span>
+         <div id="t-range" style="display:none;gap:6px;align-items:center;width:100%;margin-top:7px">
+           <input type="datetime-local" id="t-from" step="1">
+           <span class="muted">→</span>
+           <input type="datetime-local" id="t-to" step="1">
+           <button class="btn" id="t-go">Apply</button>
+         </div>
+       </div>
+       <div id="log"><div class="empty">select a run</div></div>
+     </div>
+   </div>`;
+};
+
+/* Every flag each run_*.py actually accepts, read off its argparse. Blank means
+   the flag is not passed at all, so the script's own default applies.
+   --shard-index/--shard-count are deliberately absent: the Shard box below sets
+   those, and passing them twice would conflict. */
+const STATES = {an:'Andaman & Nicobar', ap:'Andhra Pradesh', ar:'Arunachal Pradesh',
+  as:'Assam', br:'Bihar', ch:'Chandigarh', ct:'Chhattisgarh', dl:'Delhi',
+  dn:'Dadra & Nagar Haveli, Daman & Diu', ga:'Goa', gj:'Gujarat', hp:'Himachal Pradesh',
+  hr:'Haryana', jh:'Jharkhand', jk:'Jammu & Kashmir', ka:'Karnataka', kl:'Kerala',
+  la:'Ladakh', ld:'Lakshadweep', mh:'Maharashtra', ml:'Meghalaya', mn:'Manipur',
+  mp:'Madhya Pradesh', mz:'Mizoram', nl:'Nagaland', od:'Odisha', pb:'Punjab',
+  py:'Puducherry', rj:'Rajasthan', sk:'Sikkim', tn:'Tamil Nadu', tr:'Tripura',
+  ts:'Telangana', up:'Uttar Pradesh', ut:'Uttarakhand', wb:'West Bengal'};
+const S2_INDICES = ['ndvi', 'ndwi', 'ndre', 'ndmi', 'mndwi', 'savi', 'bsi', 'evi', 'lai'];
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+                'August', 'September', 'October', 'November', 'December'];
+
+const YEAR = {f: '--year', t: 'num', label: 'Year', min: 2015, max: 2100,
+              hint: 'defaults to the current year'};
+const MRANGE = [
+  {f: '--start-month', t: 'month', label: 'Start month'},
+  {f: '--end-month',   t: 'month', label: 'End month'},
+];
+const ARGSPEC = {
+  era5: [{f: '--start-date', t: 'date', label: 'Start date'},
+         {f: '--end-date',   t: 'date', label: 'End date'}],
+  // smap wants YYYYMMDD where era5 wants YYYY-MM-DD
+  smap: [{f: '--start-date', t: 'date', label: 'Start date', compact: true},
+         {f: '--end-date',   t: 'date', label: 'End date',   compact: true}],
+  lst:        [YEAR, ...MRANGE],
+  sentinel5p: [YEAR, ...MRANGE],
+  thi: [
+    {f: '--pipeline', t: 'select', label: 'Which model',
+     opts: [['all', 'both (default)'], ['gfs', 'GFS forecast only'], ['era5', 'ERA5-Land only']],
+     hint: 'blank runs both'},
+    {f: '--date', t: 'date', label: 'Date',
+     hint: 'blank uses each model\u2019s own latest available day'},
+    {f: '--cloud-target', t: 'select', label: 'Upload to',
+     opts: [['s3', 'S3'], ['azure', 'Azure'], ['both', 'both']],
+     hint: 'blank uses CLOUD_TARGET from the env'},
+    {f: '--keep-temp', t: 'flag', label: 'Keep temp files',
+     hint: 'leaves GRIBs and intermediate TIFFs on disk'}],
+  firms: [YEAR, ...MRANGE,
+    {f: '--start-date', t: 'date', label: 'Start date',
+     hint: 'an exact range; overrides the months above'},
+    {f: '--end-date',   t: 'date', label: 'End date'},
+    {f: '--state', t: 'select', label: 'State',
+     opts: Object.entries(STATES).map(([k, v]) => [k, `${v} (${k})`]),
+     hint: 'blank runs every state'},
+    {f: '--source', t: 'select', label: 'FIRMS source',
+     opts: [['MODIS_SP', 'MODIS_SP, standard, lags'], ['MODIS_NRT', 'MODIS_NRT, near real time'],
+            ['VIIRS_SNPP_SP', 'VIIRS_SNPP_SP'], ['VIIRS_SNPP_NRT', 'VIIRS_SNPP_NRT'],
+            ['VIIRS_NOAA20_NRT', 'VIIRS_NOAA20_NRT']],
+     hint: 'default MODIS_SP'},
+    {f: '--skip-download', t: 'flag', label: 'Skip download',
+     hint: 'reuse the CSV already on disk'},
+    {f: '--skip-pmtiles', t: 'flag', label: 'Skip PMTiles'},
+    {f: '--skip-upload', t: 'flag', label: 'Skip upload',
+     hint: 'dry run, writes nothing to S3'}],
+  sentinel2:  [YEAR,
+    {f: '--month', t: 'month', label: 'Single month',
+     hint: 'set this to process one month and ignore the range below'},
+    ...MRANGE,
+    {f: '--state', t: 'select', label: 'State',
+     opts: Object.entries(STATES).map(([k, v]) => [k, `${v} (${k})`]),
+     hint: 'blank runs every state'},
+    {f: '--indices', t: 'multi', label: 'Indices', opts: S2_INDICES,
+     hint: 'blank runs all nine'},
+    {f: '--scale', t: 'num', label: 'Scale (m)', min: 10, max: 1000,
+     hint: 'GEE export resolution, default 100'}],
+};
+
+/* PERIOD is not an alternative to the date fields, it is the fallback under
+   them. entrypoint.sh runs `run_X.py <PERIOD args> <shard args> <your args>`, and
+   argparse lets the last occurrence win, so a field you fill overrides PERIOD for
+   that flag only and PERIOD still supplies whatever you leave blank. These are the
+   flags PERIOD contributes per pipeline, mirroring docker/period_args.py. */
+const PERIOD_COVER = {
+  era5:       [['--start-date', '--end-date']],
+  smap:       [['--start-date', '--end-date']],
+  lst:        [['--year', '--start-month', '--end-month']],
+  sentinel5p: [['--year', '--start-month', '--end-month']],
+  // run_sentinel2.py prefers --month over the range when both are present
+  sentinel2:  [['--year', '--month'], ['--year', '--start-month', '--end-month']],
+  firms:      [['--start-date', '--end-date'], ['--year']],
+  // THI takes no window from PERIOD at all, so naming a date is a full override
+  thi:        [['--date']],
+};
+
+/* Unsaved argument entry, kept across the two-second refresh. render() replaces
+   the whole view, so without this a half-filled form is wiped between keystrokes.
+   Same reason cronDraft exists. */
+let argDraft = {};
+const draftFor = name => (argDraft[name] = argDraft[name] || {});
+
+/* Has the admin filled in enough to make PERIOD irrelevant? */
+function periodOverridden(name) {
+  const d = draftFor(name);
+  return (PERIOD_COVER[name] || []).some(set =>
+    set.every(f => String(d[f] ?? '').trim()));
+}
+
+function argFields(name) {
+  const spec = ARGSPEC[name] || [];
+  if (!spec.length) return '<div class="sub">this pipeline takes no arguments</div>';
+  const d = draftFor(name);
+  const cur = f => String(d[f] ?? '');
+  const opt = (v, l, sel) => `<option value="${esc(v)}"${sel ? ' selected' : ''}>${esc(l)}</option>`;
+  return `<div class="argrid">${spec.map(a => {
+    const id = `arg-${name}-${a.f.replace(/^--/, '')}`;
+    const v = cur(a.f);
+    let input;
+    if (a.t === 'date') input = `<input type="date" id="${id}" data-arg="${a.f}" value="${esc(v)}"${a.compact ? ' data-compact="1"' : ''}>`;
+    else if (a.t === 'num') input = `<input type="number" id="${id}" data-arg="${a.f}" min="${a.min}" max="${a.max}" placeholder="default" value="${esc(v)}">`;
+    else if (a.t === 'month') input = `<select id="${id}" data-arg="${a.f}">${
+      opt('', 'default', !v)}${MONTHS.map((m, i) => opt(i + 1, `${i + 1}, ${m}`, v === String(i + 1))).join('')}</select>`;
+    else if (a.t === 'select') input = `<select id="${id}" data-arg="${a.f}">${
+      opt('', 'all', !v)}${a.opts.map(([o, l]) => opt(o, l, v === o)).join('')}</select>`;
+    else if (a.t === 'flag') input = `<label class="tog" style="padding:6px 0"><input type="checkbox" id="${id}" data-arg="${a.f}" data-flag="1"${
+      v === '1' ? ' checked' : ''}> pass ${esc(a.f)}</label>`;
+    else input = `<div class="multi" id="${id}" data-arg="${a.f}">${a.opts.map(o =>
+      `<label class="tog"><input type="checkbox" value="${esc(o)}"${
+        (v ? v.split(',') : []).includes(o) ? ' checked' : ''}> ${esc(o)}</label>`).join('')}</div>`;
+    return `<label class="argf"><span>${esc(a.label)}</span>${input}
+      ${a.hint ? `<em>${esc(a.hint)}</em>` : ''}</label>`;
+  }).join('')}</div>`;
+}
+
+/* Read the fields back into the exact argv the script will see. */
+function buildArgs(name) {
+  const d = draftFor(name), out = [];
+  (ARGSPEC[name] || []).forEach(a => {
+    let v = String(d[a.f] ?? '').trim();
+    if (!v) return;
+    if (a.t === 'flag') { out.push(a.f); return; }   // store_true takes no value
+    // all nine indices is the same as not passing --indices at all
+    if (a.t === 'multi' && v.split(',').length >= a.opts.length) return;
+    if (a.compact) v = v.replace(/-/g, '');   // smap wants YYYYMMDD
+    out.push(a.f, v);
+  });
+  return out.join(' ');
+}
+
+/* One place that copies a control's value into the draft. */
+function readControl(el, name) {
+  const d = draftFor(name), f = el.closest('[data-arg]').dataset.arg;
+  const host = document.querySelector(`[id^="arg-${name}-"][data-arg="${f}"]`);
+  d[f] = host.classList.contains('multi')
+    ? [...host.querySelectorAll('input:checked')].map(i => i.value).join(',')
+    : host.dataset.flag ? (host.checked ? '1' : '')
+    : (host.value || '').trim();
+}
+
+routes['/p'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  const name = new URLSearchParams(location.hash.split('?')[1] || '').get('name');
+  const p = state.pipelines.find(x => x.name === name);
+  if (!p) return '<div class="empty">unknown pipeline</div>';
+  const l = p.latest, sc = p.schedule;
+  const shards = Math.max(1, ...p.runs.map(r => +(r.shard || '0/1').split('/')[1] || 1));
+
+  setTimeout(() => {
+    document.querySelectorAll('[data-run]').forEach(b => b.onclick = () =>
+      runNow(name, b.dataset.period, b, b.dataset.force === '1'));
+    const g = document.getElementById('adv-go');
+    const prev = () => {
+      const el = document.getElementById('adv-preview');
+      const note = document.getElementById('adv-periodnote');
+      if (!el) return;
+      const over = periodOverridden(name);
+      const per = document.getElementById('adv-period');
+      const month = per ? per.value : (name === 'era5' ? 'current' : 'previous');
+      el.innerHTML = `python run_scripts/run_${name}.py `
+        + `<span style="color:${over ? 'var(--faint)' : 'var(--dim)'};${
+             over ? 'text-decoration:line-through' : ''}" title="${
+             over ? 'your fields below replace these' : 'supplied from PERIOD'
+           }">&lt;${esc(month)} month&gt;</span> `
+        + `<span style="color:var(--accent)">${esc(buildArgs(name))}</span>`;
+      if (per) per.disabled = over;
+      if (note) note.textContent = over
+        ? 'ignored, your fields below already fix the dates'
+        : 'fills in whatever you leave blank below';
+    };
+    document.querySelectorAll('#view [data-arg]').forEach(el =>
+      el.addEventListener('change', e => { readControl(e.target, name); prev(); }));
+    document.getElementById('adv-period').addEventListener('change', prev);
+    prev();
+    const rs = document.getElementById('adv-reset');
+    if (rs) rs.onclick = () => { argDraft[name] = {}; render(); };
+    if (g) g.onclick = () => runNow(name,
+      document.getElementById('adv-period').value, g,
+      document.getElementById('adv-force').checked,
+      buildArgs(name),
+      document.getElementById('adv-shard').value.trim());
+  }, 0);
+
+  const stat = (k, v, c) => `<div style="padding:12px 16px;border-right:1px solid var(--line)">
+      <div class="muted" style="font:10px/1.6 var(--sans);letter-spacing:.1em;text-transform:uppercase">${k}</div>
+      <div style="font:600 17px/1.5 var(--mono);color:${c || 'var(--fg)'}">${v}</div></div>`;
+
+  return `<div style="display:flex;align-items:baseline;gap:12px">
+      <h2>${name}</h2>
+      <a href="#/" class="muted" style="font:11px var(--mono)">← overview</a>
+    </div>
+    <div class="sub">${shards} shard${shards > 1 ? 's' : ''} · ${sc.expression || 'not scheduled'}${sc.timezone ? ' · ' + sc.timezone : ''}
+      ${srcFiles(name).map(f => `· <a href="${GH}/blob/main/${f}" target="_blank" rel="noopener noreferrer" title="the pipeline itself on GitHub">${GHICON}${f}</a>`).join(' ')}
+      · <a href="${GH}/blob/main/run_scripts/run_${name}.py" target="_blank" rel="noopener noreferrer" title="the entry point the task runs, and the source of the arguments below">${GHICON}run_${name}.py</a>
+      · <a href="${GH}/tree/main/run_scripts" target="_blank" rel="noopener noreferrer" title="all entry points on GitHub">${GHICON}run_scripts/</a></div>
+
+    <div class="panel" style="display:flex;flex-wrap:wrap;margin-bottom:14px">
+      ${stat('status', l ? l.status : 'no runs', l ? statusColor(l.status) : 'var(--idle)')}
+      ${stat('last duration', dur(l && l.duration_s))}
+      ${stat('last run', rel(l && l.last_ms, state.now_ms))}
+      ${stat('next run', sc.state === 'DISABLED' ? 'paused' : rel(sc.next_ms, state.now_ms))}
+      ${stat('errors', (l && l.errors) || 0, (l && l.errors) ? 'var(--fail)' : 'var(--dim)')}
+    </div>
+
+
+    <div class="panel" style="padding:15px 16px;margin-bottom:14px">
+      <div class="phead" style="padding:0 0 11px;border:none">Run</div>
+      <div style="display:flex;gap:9px;flex-wrap:wrap">
+        <button class="btn ${name === 'era5' ? 'primary' : ''}" data-run="1" data-period="current">Run current month</button>
+        <button class="btn ${name === 'era5' ? '' : 'primary'}" data-run="1" data-period="previous">Run previous month</button>
+        <button class="btn" data-run="1" data-period="current" data-force="1"
+          title="re-process the current month and overwrite what is already in S3">Refresh (overwrite)</button>
+      </div>
+      <details data-k="adv" style="margin-top:13px">
+        <summary style="cursor:pointer;color:var(--dim);font:12px var(--sans)">Advanced, custom arguments</summary>
+        <div class="sub" style="margin:9px 0 10px">One-off launch. The schedule is never modified.</div>
+        ${argFields(name)}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px;
+                    padding-top:12px;border-top:1px solid var(--line)">
+          <label class="argf" style="flex-direction:row;align-items:center;gap:7px">
+            <span style="letter-spacing:.1em">Base month</span>
+            <select id="adv-period" style="width:auto"><option value="previous"${name === 'era5' ? '' : ' selected'}>previous month</option><option value="current"${name === 'era5' ? ' selected' : ''}>current month</option></select>
+          </label>
+          <em id="adv-periodnote" style="font:11px var(--mono);color:var(--faint);font-style:normal"></em>
+          <input type="text" id="adv-shard" placeholder="shard (blank = all)" style="width:150px">
+          <label class="tog"><input type="checkbox" id="adv-force"> overwrite S3</label>
+          <span style="flex:1"></span>
+          <button class="btn" id="adv-reset">Clear</button>
+          <button class="btn primary" id="adv-go">Launch</button>
+        </div>
+        <div class="sub" style="margin-top:9px">Command:
+          <code id="adv-preview" style="color:var(--accent)">python run_scripts/run_${name}.py</code></div>
+        <div class="sub" style="margin-top:5px">Anything left blank is not passed, so the base month applies.
+          Shard is set by the box above, not by <b>--shard-index</b>.</div>
+      </details>
+    </div>
+
+    <div class="phead" style="border:none;padding:4px 0 8px">Scheduled runs</div>
+    ${table('t-pbatch', [
+      {k:'started_ms', label:'Started', render: b => `<span class="muted">${stamp(b.started_ms)}</span>`},
+      {k:'shards', label:'Shards', num:true, render: b => b.short
+        ? `<b style="color:var(--fail)" title="${b.expected - b.shards} shard(s) never started, check the Fargate vCPU quota">${b.shards} of ${b.expected}</b>`
+        : `${b.shards}${b.expected ? ' of ' + b.expected : ''}`},
+      {k:'status', label:'Status', render: b => `<span class="pill s-${b.status}">${b.status}</span>`},
+      {k:'total_s', label:'Total', num:true, render: b => dur(b.total_s) + (b.done ? '' : ' so far')},
+      {k:'elapsed_s', label:'Wall clock', num:true, render: b => dur(b.elapsed_s)},
+      {k:'errors', label:'Errors', num:true, render: b => b.errors ? `<b style="color:var(--fail)">${b.errors}</b>` : '0'},
+    ], batches(p.runs, undefined, p.expected_shards), {default:{k:'started_ms',dir:-1}, empty:'no runs', maxHeight:'240px'})}
+    <div class="phead" style="border:none;padding:14px 0 8px">Individual shards</div>
+    ${table('t-pruns', [
+      {k:'started_ms', label:'Started', render: r => `<span class="muted">${stamp(r.started_ms)}</span>`},
+      {k:'shard', label:'Shard', render: r => r.shard || '-'},
+      {k:'status', label:'Status', render: r => spill(r.status)},
+      {k:'duration_s', label:'Duration', num:true, render: r => dur(r.duration_s)},
+      {k:'errors', label:'Errors', num:true, render: r => r.errors ? `<b style="color:var(--fail)">${r.errors}</b>` : '0'},
+      {k:'task', label:'', render: r => `<a href="#/runs?p=${name}&s=${encodeURIComponent(r.stream)}">logs</a>`},
+    ], p.runs, {default:{k:'started_ms',dir:-1}, empty:'no runs recorded', maxHeight:'380px'})}
+    ${statusKey('SUCCESS', 'PARTIAL', 'FAILED', 'TIMEOUT', 'INCOMPLETE')}`;
+};
+
+/* Schedules are picked, not typed. EventBridge cron is
+   cron(minute hour day-of-month month day-of-week year); these two functions are
+   the only places that shape is known about. */
+const DOW = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+const DOW_LABEL = {MON:'Monday', TUE:'Tuesday', WED:'Wednesday', THU:'Thursday',
+                   FRI:'Friday', SAT:'Saturday', SUN:'Sunday'};
+let cronDraft = {};   // unsaved edits, kept across the 2s re-render
+const ord = n => n + (n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd'
+                    : n % 10 === 3 && n !== 13 ? 'rd' : 'th');
+
+function parseCron(expr) {
+  const m = /^cron\(\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s*\)$/.exec(expr || '');
+  if (!m) return null;
+  const [, mi, hh, dom, mon, dow] = m;
+  const time = `${hh.padStart(2, '0')}:${mi.padStart(2, '0')}`;
+  // A pinned month means yearly. Without this the row fell back to a monthly
+  // default, showed as unsaved, and one Save would have quietly turned a yearly
+  // schedule into a monthly one.
+  if (mon !== '*') return {freq: 'yearly', day: dom.toUpperCase(), month: mon, time};
+  if (dom === '*') return {freq: 'daily', day: '', time};
+  if (dom === '?') return {freq: 'weekly', day: dow.toUpperCase(), time};
+  return {freq: 'monthly', day: dom.toUpperCase(), time};
+}
+
+function buildCron(d) {
+  const [hh, mi] = (d.time || '01:00').split(':').map(Number);
+  if (d.freq === 'daily')  return `cron(${mi} ${hh} * * ? *)`;
+  if (d.freq === 'weekly') return `cron(${mi} ${hh} ? * ${d.day || 'MON'} *)`;
+  if (d.freq === 'yearly') return `cron(${mi} ${hh} ${d.day || '1'} ${d.month || '1'} ? *)`;
+  return `cron(${mi} ${hh} ${d.day || 'L'} * ? *)`;
+}
+
+/* Plain English, so the row reads without decoding the expression. */
+function cronWords(d) {
+  const t = d.time || '01:00';
+  if (d.freq === 'daily') return `every day at ${t}`;
+  if (d.freq === 'weekly') return `every ${DOW_LABEL[d.day] || 'Monday'} at ${t}`;
+  if (d.freq === 'yearly') {
+    const mn = MONTHS[(+(d.month || 1)) - 1] || 'January';
+    return `once a year on ${ord(+(d.day || 1))} ${mn} at ${t}`;
+  }
+  if (d.day === 'L') return `last day of every month at ${t}`;
+  return `the ${ord(+d.day)} of every month at ${t}`;
+}
+
+routes['/schedule'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  const rows = state.pipelines.filter(p => p.schedule.expression).map(p => {
+    // Seed the draft from what is deployed; keep it once the admin starts editing
+    // so the two-second refresh cannot wipe a half-made change.
+    if (!cronDraft[p.name]) cronDraft[p.name] =
+      parseCron(p.schedule.expression) || {freq: 'monthly', day: 'L', time: '01:00'};
+    return {name: p.name, expr: p.schedule.expression, tz: p.schedule.timezone,
+            st: p.schedule.state, next: p.schedule.next_ms, d: cronDraft[p.name],
+            pa: p.schedule.params || {}, tasks: p.schedule.tasks || 1,
+            dirty: buildCron(cronDraft[p.name]) !== p.schedule.expression};
+  });
+  setTimeout(() => {
+    document.querySelectorAll('[data-cron]').forEach(el => el.onchange = () => {
+      cronDraft[el.dataset.cron][el.dataset.f] = el.value;
+      const d = cronDraft[el.dataset.cron];
+      if (d.freq === 'monthly' && !/^(L|\d+)$/.test(d.day || '')) d.day = 'L';
+      if (d.freq === 'weekly' && !DOW.includes(d.day)) d.day = 'MON';
+      if (d.freq === 'yearly') { if (!/^\d+$/.test(d.day || '')) d.day = '1'; d.month = d.month || '1'; }
+      render();
+    });
+    document.querySelectorAll('[data-save]').forEach(b => b.onclick = () => saveCron(b.dataset.save));
+    document.querySelectorAll('[data-reset]').forEach(b => b.onclick = () => {
+      delete cronDraft[b.dataset.reset]; render();
+    });
+    document.querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => {
+      const [pipe, cur] = b.dataset.toggle.split('|');
+      saveCron(pipe, cur === 'ENABLED' ? 'DISABLED' : 'ENABLED');
+    });
+  }, 0);
+  const opts = (list, cur) => list.map(([v, l]) =>
+    `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`).join('');
+  const MDAYS = [['L', 'last day']].concat(
+    Array.from({length: 28}, (_, i) => [String(i + 1), `day ${i + 1}`]));
+  return `<h2>Schedule</h2><div class="sub">all times Asia/Kolkata · sharded pipelines fire every shard on the same cron, so an edit applies to all of them · days 29-31 are not offered because they do not exist every month, use <b>last day</b></div>
+    <div class="panel" style="padding:10px 13px;margin-bottom:12px;color:var(--run);font:11px var(--mono)">
+      ⚠ CloudFormation owns these schedules. Edits here take effect immediately, but the next
+      <b>infra/deploy.sh</b> resets them unless <b>infra/template.yaml</b> is changed to match.
+      Parameters are read-only here, they come from each task definition, so change them in
+      <b>infra/template.yaml</b>. To override them for one run, use Advanced on the pipeline page.
+    </div>
+    <div id="cron-msg" class="sub"></div>
+    ${table('t-sched', [
+      {k:'name', label:'Pipeline', render: r => `<b>${r.name}</b>`},
+      {k:'freq', label:'Runs', sortVal: r => r.d.freq, render: r =>
+        `<div class="cronpick">
+           <select data-cron="${r.name}" data-f="freq">${opts(
+             [['monthly', 'Monthly'], ['weekly', 'Weekly'], ['daily', 'Daily'], ['yearly', 'Yearly']], r.d.freq)}</select>
+           ${r.d.freq === 'yearly' ? `<select data-cron="${r.name}" data-f="month">${opts(
+             MONTHS.map((m, i) => [String(i + 1), m]), String(r.d.month || '1'))}</select>` : ''}
+           ${r.d.freq === 'daily' ? '' : `<span class="muted">on</span>
+             <select data-cron="${r.name}" data-f="day">${opts(
+               r.d.freq === 'weekly' ? DOW.map(v => [v, DOW_LABEL[v]])
+                 : r.d.freq === 'yearly' ? MDAYS.filter(([v]) => v !== 'L')
+                 : MDAYS, r.d.day)}</select>`}
+           <span class="muted">at</span>
+           <input type="time" data-cron="${r.name}" data-f="time" value="${esc(r.d.time)}">
+         </div>`},
+      {k:'expr', label:'Cron', sortVal: r => buildCron(r.d), render: r =>
+        `<div class="muted" style="font:11px var(--mono)" title="${esc(cronWords(r.d))}">${esc(buildCron(r.d))}</div>
+         <div style="font:11px var(--mono);color:${r.dirty ? 'var(--run)' : 'var(--faint)'}">${
+           r.dirty ? '● unsaved · ' + esc(cronWords(r.d)) : esc(cronWords(r.d))}</div>`},
+      {k:'pa', label:'Parameters', sortVal: r => (r.pa.run || {}).PERIOD || '', render: r => {
+        const pa = r.pa, run = pa.run || {};
+        if (pa.error) return `<span class="muted" title="${esc(pa.error)}">unavailable</span>`;
+        const hrs = +run.MAX_RUNTIME_SECONDS
+          ? `${(+run.MAX_RUNTIME_SECONDS / 3600).toFixed(run.MAX_RUNTIME_SECONDS % 3600 ? 1 : 0)}h`
+          : null;
+        const chip = (k, v, t) => `<span class="prm" title="${esc(t)}"><b>${esc(k)}</b>${esc(v)}</span>`;
+        const rest = Object.entries(run).filter(([k]) =>
+          !['PERIOD', 'SHARD_COUNT', 'MAX_RUNTIME_SECONDS'].includes(k));
+        return `<div class="prms">
+          ${chip('month', run.PERIOD || 'current',
+                 'PERIOD - which month the run processes: previous means last calendar month')}
+          ${chip('tasks', r.tasks, `${r.tasks} task${r.tasks > 1 ? 's' : ''} fire on this cron, one per shard (SHARD_INDEX 0-${r.tasks - 1}); SHARD_COUNT=${run.SHARD_COUNT || 1}`)}
+          ${chip('size', `${pa.cpu} vCPU · ${pa.memory_gb} GB`, 'Fargate task size from the task definition')}
+          ${hrs ? chip('limit', hrs, `MAX_RUNTIME_SECONDS=${run.MAX_RUNTIME_SECONDS} - the task is killed as TIMEOUT past this`) : ''}
+          ${rest.map(([k, v]) => chip(k.toLowerCase().replace(/_/g, ' '), v, `${k}=${v}`)).join('')}
+          <span class="prm more" title="${esc(Object.entries(pa.other || {})
+            .map(([k, v]) => `${k}=${v}`).join('\n'))}">+${Object.keys(pa.other || {}).length} env</span>
+        </div>`;
+      }},
+      {k:'st', label:'State', render: r =>
+        `<a href="#" data-toggle="${r.name}|${r.st}" title="click to ${r.st === 'ENABLED' ? 'pause' : 'resume'} this schedule"><span class="pill s-${r.st === 'ENABLED' ? 'SUCCESS' : 'NONE'}">${r.st}</span></a>`},
+      {k:'next', label:'Next fire', render: r => `${stamp(r.next)} <span class="muted">${rel(r.next, state.now_ms)}</span>`},
+      {k:'act', label:'', sortVal: r => r.name, render: r =>
+        `<button class="btn${r.dirty ? ' primary' : ''}" data-save="${r.name}"${r.dirty ? '' : ' disabled'}>Save</button>
+         ${r.dirty ? `<button class="btn" data-reset="${r.name}">Undo</button>` : ''}`},
+    ], rows, {default:{k:'next',dir:1}})}`;
+};
+
+/* Launch a pipeline on demand. The Lambda replays the schedule's own payload,
+   so a manual run matches the scheduled one exactly. */
+async function runNow(pipeline, period, btn, force, args, shard) {
+  const p = (state.pipelines.find(x => x.name === pipeline) || {});
+  const shards = Math.max(1, ...(p.runs || []).map(r => +(r.shard || '0/1').split('/')[1] || 1));
+  if (!await confirmRun({pipeline, period, shards, force, args, shard})) return;
+
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'starting…'; }
+  const t = toast(`Launching ${pipeline}…`,
+                  'loading', `${period} month${force ? ' · overwriting' : ''}`);
+  try {
+    const r = await fetch(`?${TOKEN ? 't=' + encodeURIComponent(TOKEN) + '&' : ''}api=runtask`
+      + `&pipeline=${encodeURIComponent(pipeline)}&period=${encodeURIComponent(period)}`
+      + (force ? '&force=1' : '')
+      + (args ? `&args=${encodeURIComponent(args)}` : '')
+      + (shard ? `&shard=${encodeURIComponent(shard)}` : ''),
+      {method: 'POST', credentials: 'same-origin'});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    t.done(`${pipeline}: ${d.count} task${d.count > 1 ? 's' : ''} started`, 'ok',
+           d.started.map(x => x.slice(0, 8)).join(' · '));
+    sync();
+  } catch (e) {
+    t.done(`${pipeline} did not start`, 'err', e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = label || 'Run'; }
+  }
+}
+
+async function saveCron(pipeline, forceState) {
+  const msg = document.getElementById('cron-msg');
+  const cron = forceState ? '' : buildCron(cronDraft[pipeline] || {});
+  msg.textContent = 'saving…';
+  try {
+    const r = await fetch(`?t=${encodeURIComponent(TOKEN)}&api=setcron&pipeline=${encodeURIComponent(pipeline)}`
+      + (cron ? `&cron=${encodeURIComponent(cron)}` : '')
+      + (forceState ? `&state=${forceState}` : ''), {method: 'POST'});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.status);
+    msg.innerHTML = `<span style="color:var(--ok)">updated ${d.updated.length} schedule(s): ${d.updated.join(', ')}</span>`;
+    delete cronDraft[pipeline];   // re-seed from what is now deployed
+    toast(`${pipeline} schedule saved`, 'ok',
+          forceState ? forceState.toLowerCase() : cronWords(parseCron(cron) || {})).done(
+          `${pipeline} schedule saved`, 'ok',
+          forceState ? forceState.toLowerCase() : cronWords(parseCron(cron) || {}));
+    sync();
+  } catch (e) {
+    msg.innerHTML = `<span style="color:var(--fail)">${esc(e.message)}</span>`;
+  }
+}
+
+routes['/data'] = () => {
+  if (!dataCache) { api('api=data').then(d => { dataCache = d; render(); }).catch(() => {});
+    return '<h2>Coverage</h2><div class="sub">reading s3…</div><div class="panel"><div class="empty">reading s3…</div></div>'; }
+
+  // Group by calendar month, not by the exact filename date. era5 dates its
+  // files to the 1st of the month and every other pipeline to the last day, so
+  // keying on the full date gave August two columns and cut the visible history
+  // in half.
+  const ym = d => d.slice(0, 6);
+  const allMonths = [...new Set(dataCache.layers.flatMap(l => l.months.map(m => ym(m.date))))]
+    .sort().reverse().slice(0, 5).reverse();
+  const label = d => {
+    const mm = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return `${mm[+d.slice(4, 6) - 1]} ${d.slice(2, 4)}`;
+  };
+  const rows = dataCache.layers.filter(l => l.months.length).map(l => {
+    // One calendar month should never appear twice; if it does, keep the most
+    // complete reading of it.
+    const by = {};
+    for (const m of l.months) {
+      const k = ym(m.date), cur = by[k];
+      if (!cur || m.count > cur.count || (m.count === cur.count && m.date > cur.date)) by[k] = m;
+    }
+    const latest = l.months[0];
+    return {layer: l.layer, exp: l.expected_states, by, latest,
+            date: latest.date, count: latest.count, bytes: latest.bytes};
+  });
+
+  return `<h2>Coverage</h2>
+    <div class="sub">How many of India's ${rows[0] ? rows[0].exp : 36} states have data for each month.
+      A full month is all ${rows[0] ? rows[0].exp : 36}; anything less is a gap worth investigating.
+      ${dataCache.index_built_ms ? `Index built ${rel(dataCache.index_built_ms, Date.now())}.` : ''}</div>
+    ${table('t-data', [
+      {k:'layer', label:'Layer', render: r => `<b>${r.layer}</b>`},
+      {k:'count', label:'Latest month', sortVal: r => r.count / r.exp, render: r => {
+        const pct = Math.round(100 * r.count / r.exp);
+        const c = r.count >= r.exp ? 'var(--ok)' : r.count >= r.exp / 2 ? 'var(--run)' : 'var(--fail)';
+        return `<span class="cov"><i style="width:${pct}%;background:${c}"></i></span>
+          <b style="color:${c}">${r.count} of ${r.exp}</b>
+          <span class="muted"> states · ${label(r.date)}</span>`;
+      }},
+      {k:'history', label:'By month', sortVal: r => Object.keys(r.by).length, render: r =>
+        `<div class="months">${allMonths.map(d => {
+          const m = r.by[d];
+          const n = m ? m.count : 0;
+          const pct = Math.round(100 * n / r.exp);
+          const c = !m ? 'var(--line)' : n >= r.exp ? 'var(--ok)'
+                  : n >= r.exp / 2 ? 'var(--run)' : 'var(--fail)';
+          return `<span class="mo ${m ? '' : 'miss'}"
+            title="${label(d)}, ${m ? `${n} of ${r.exp} states, ${mb(m.bytes)} · files dated ${m.date}` : 'no data'}">
+            <span class="lbl">${label(d).split(' ')[0]}</span>
+            <span class="cnt">${m ? n : '·'}</span>
+            <span class="fill" style="width:${pct}%;background:${c}"></span></span>`;
+        }).join('')}</div>`},
+      {k:'bytes', label:'Latest size', num:true, render: r => mb(r.bytes)},
+    ], rows, {default:{k:'count',dir:1},
+      onRow: r => { location.hash = `#/browse?q=${encodeURIComponent('_' + r.layer + '_' + r.date)}`; }})}`;
+};
+
+routes['/browse'] = () => {
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  const prefix = q.get('p') || '';
+  const query = q.get('q') || '';
+
+  setTimeout(() => {
+    const i = document.getElementById('b-q');
+    if (!i) return;
+    i.value = query;
+    const go = () => {
+      const v = i.value.trim();
+      location.hash = v ? `#/browse?q=${encodeURIComponent(v)}`
+                        : `#/browse${prefix ? '?p=' + encodeURIComponent(prefix) : ''}`;
+    };
+    i.onkeydown = e => { if (e.key === 'Enter') go(); };
+    const b = document.getElementById('b-go'); if (b) b.onclick = go;
+    const c = document.getElementById('b-clear');
+    if (c) c.onclick = e => { e.preventDefault(); location.hash = '#/browse'; };
+    const a = document.getElementById('b-addall');
+    if (a) a.onclick = e => { e.preventDefault(); addManyToMap(window._lastPm || []); };
+  }, 0);
+
+  const bar = `<div class="panel" style="padding:11px;margin-bottom:12px;display:flex;gap:8px;align-items:center">
+      <input type="search" id="b-q" placeholder="search every key under the data prefix…" style="flex:1">
+      <button class="btn" id="b-go">Search</button>
+      ${query ? '<a href="#" id="b-clear" class="muted">clear</a>' : ''}
+      <a href="#" id="b-addall">+ all mappable to map</a>
+    </div>`;
+
+  if (query) {
+    if (!window._sr || window._sq !== query) {
+      window._sq = query;
+      api(`api=search&q=${encodeURIComponent(query)}`)
+        .then(d => { window._sr = d; render(); }).catch(() => { window._sr = {results: []}; render(); });
+      return `<h2>Storage browser</h2><div class="sub">searching…</div>${bar}
+        <div class="panel"><div class="empty">searching…</div></div>`;
+    }
+    const res = window._sr;
+    window._lastPm = res.results.filter(r => MAPPABLE.test(r.key)).map(r => r.key);
+    return `<h2>Storage browser</h2><div class="sub">${res.results.length} match${res.results.length === 1 ? '' : 'es'} for “${esc(query)}”${res.truncated ? ' (truncated)' : ''}</div>${bar}
+      ${table('t-br', [
+        {k:'key', label:'Key', render: r => `<span>${esc(r.key.replace(/^.*parameters-v3\//, ''))}</span>`},
+        {k:'size', label:'Size', num:true, render: r => mb(r.size)},
+        {k:'modified', label:'Modified', render: r => `<span class="muted">${stamp(r.modified)}</span>`},
+        {k:'act', label:'', sortVal: r => r.key, render: r => objActions(r.key)},
+      ], res.results, {default:{k:'modified',dir:-1}, empty:'no matches'})}`;
+  }
+
+  if (!window._br || window._br.prefix !== prefix) {
+    api(`api=browse${prefix ? '&prefix=' + encodeURIComponent(prefix) : ''}`)
+      .then(d => { window._br = {prefix, data: d}; render(); }).catch(() => {});
+    return `<h2>Storage browser</h2>${bar}<div class="panel"><div class="empty">listing…</div></div>`;
+  }
+  const d = window._br.data;
+  const parts = d.prefix.replace(/\/$/, '').split('/');
+  const crumbs = parts.map((seg, i) =>
+    `<a href="#/browse?p=${encodeURIComponent(parts.slice(0, i + 1).join('/') + '/')}">${esc(seg)}</a>`)
+    .join(' <span class="muted">/</span> ');
+  window._lastPm = d.objects.filter(o => MAPPABLE.test(o.key)).map(o => o.key);
+  const rows = [
+    ...d.folders.map(f => ({kind:'dir', name: f.replace(d.prefix, '').replace(/\/$/, ''), key: f, size: -1, modified: 0})),
+    ...d.objects.map(o => ({kind:'file', name: o.key.replace(d.prefix, ''), key: o.key, size: o.size, modified: o.modified})),
+  ];
+  return `<h2>Storage browser</h2><div class="sub">${crumbs}</div>${bar}
+    ${table('t-br', [
+      {k:'name', label:'Name', sortVal: r => (r.kind === 'dir' ? '0' : '1') + r.name,
+       render: r => r.kind === 'dir'
+         ? `<a href="#/browse?p=${encodeURIComponent(r.key)}">▸ ${esc(r.name)}</a>`
+         : `<span>${esc(r.name)}</span>`},
+      {k:'size', label:'Size', num:true, render: r => r.size < 0 ? '<span class="muted">-</span>' : mb(r.size)},
+      {k:'modified', label:'Modified', render: r => r.modified ? `<span class="muted">${stamp(r.modified)}</span>` : ''},
+      {k:'act', label:'', sortVal: r => r.key, render: r => r.kind === 'file' ? objActions(r.key) : ''},
+    ], rows, {default:{k:'name',dir:1}, empty:'empty prefix'})}`;
+};
+
+routes['/stack'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  return `<h2>CloudFormation</h2><div class="sub">stack ${state.stack}</div>
+    ${table('t-cfn', [
+      {k:'ts', label:'When', render: r => `<span class="muted">${stamp(r.ts)}</span>`},
+      {k:'status', label:'Status', render: r => `<b style="color:${/FAILED|ROLLBACK/.test(r.status) ? 'var(--fail)' : /COMPLETE/.test(r.status) ? 'var(--ok)' : 'var(--run)'}">${r.status}</b>`},
+      {k:'resource', label:'Resource'},
+      {k:'type', label:'Type', render: r => `<span class="muted">${esc(r.type)}</span>`},
+      {k:'reason', label:'Reason', render: r => r.reason ? `<span class="muted">${esc(r.reason)}</span>` : ''},
+    ], state.stack_events, {default:{k:'ts',dir:-1}})}`;
+};
+
+routes['/builds'] = () => {
+  if (!state) return '<div class="empty">loading…</div>';
+  const running = state.builds.find(b => b.status === 'IN_PROGRESS');
+  if (buildStream === null && running) openBuild(running);
+  setTimeout(() => {
+    document.querySelectorAll('[data-build]').forEach(a => a.onclick = e => {
+      e.preventDefault();
+      openBuild(state.builds.find(b => b.id === a.dataset.build));
+    });
+    paintBuildLog();
+  }, 0);
+  return `<h2>Image builds</h2><div class="sub">CodeBuild → ECR${running ? ' · a build is running, its log tails below' : ''}</div>
+    ${table('t-bld', [
+      {k:'ts', label:'Started', render: r => `<span class="muted">${stamp(r.ts)}</span>`},
+      {k:'status', label:'Status', render: r => `<b style="color:${r.status === 'SUCCEEDED' ? 'var(--ok)' : r.status === 'IN_PROGRESS' ? 'var(--run)' : 'var(--fail)'}">${r.status}</b>`},
+      {k:'id', label:'Build', render: r => r.stream
+        ? `<a href="#" data-build="${r.id}">${r.id}</a>` : r.id},
+      {k:'phase', label:'Phase'},
+      {k:'duration_s', label:'Duration', num:true, render: r => dur(r.duration_s)},
+    ], state.builds, {default:{k:'ts',dir:-1}, empty:'no builds yet', maxHeight:'230px'})}
+    <div class="panel" style="margin-top:12px;display:flex;flex-direction:column;height:calc(100vh - 430px);min-height:240px">
+      <div class="phead"><span id="b-title" style="text-transform:none;letter-spacing:0;font-family:var(--mono)">${esc(buildStream || 'select a build')}</span>
+        <div class="spacer"></div>
+        <label class="tog"><input type="checkbox" id="b-follow" checked> follow</label>
+        <span id="b-lines" class="muted"></span>
+      </div>
+      <div id="blog" style="font:12px/1.6 var(--mono);padding:10px 14px;white-space:pre-wrap;overflow:auto;flex:1;min-height:0">
+        <div class="empty">select a build to tail its log</div></div>
+    </div>`;
+};
+
+/* ---------- build logs ---------- */
+/* Same incremental nextForwardToken tail as the pipeline logs, so a running
+   build streams without re-fetching what has already been shown. */
+function openBuild(b) {
+  if (!b || !b.stream || b.stream === buildStream) return;
+  buildStream = b.stream; buildGroup = b.group; buildToken = null; buildLines = [];
+  pollBuild();
+}
+async function pollBuild() {
+  if (!buildStream) return;
+  const cur = buildStream;
+  try {
+    const d = await api(`api=logs&group=build&stream=${encodeURIComponent(cur)}`
+      + (buildToken ? `&token=${encodeURIComponent(buildToken)}` : ''));
+    if (cur !== buildStream) return;
+    if (d.events && d.events.length) { buildLines.push(...d.events); paintBuildLog(); }
+    buildToken = d.token || buildToken;
+  } catch (e) {}
+}
+function paintBuildLog() {
+  const box = document.getElementById('blog');
+  if (!box) return;
+  const t = document.getElementById('b-title');
+  if (t) t.textContent = buildStream || 'select a build';
+  const c = document.getElementById('b-lines');
+  if (c) c.textContent = buildLines.length ? `${buildLines.length} lines` : '';
+  if (!buildLines.length) { box.innerHTML = '<div class="empty">select a build to tail its log</div>'; return; }
+  box.innerHTML = buildLines.slice(-3000).map(l =>
+    `<div class="lv-${level(l.msg)}"><span class="ts" style="color:var(--faint)">${clock(l.ts)}</span> <span>${esc(l.msg)}</span></div>`).join('');
+  const f = document.getElementById('b-follow');
+  if (f && f.checked) box.scrollTop = box.scrollHeight;
+}
+
+/* ---------- run logs ---------- */
+/* Open at the newest output. Paging from the head of a long run means staring
+   at hours-old lines while the interesting part is at the bottom. */
+function openRun(stream) {
+  if (selRun === stream) return;
+  selRun = stream; logToken = null; logLines = []; logWindow = null;
+  logView = 'logs'; filesCache = null;
+  jumpToLatest();
+}
+/* Re-open the stream at its newest events rather than paging from the start,
+   for runs with tens of thousands of lines. */
+/* Reload a run's log restricted to a wall-clock window. Inputs are local time;
+   CloudWatch wants epoch ms, and Date parses datetime-local as local. */
+
+
+/* Relative windows are what you actually want on a log: the last N minutes of
+   a run, not a calendar date. The absolute picker stays behind "custom". */
+async function applyRelativeWindow(minutes) {
+  if (!selRun) return;
+  const end = (logLines.length ? logLines[logLines.length - 1].ts : Date.now());
+  logWindow = {from: end - minutes * 60000, to: null};
+  await loadWindow();
+}
+
+async function loadWindow() {
+  const s = selRun;
+  logLines = []; logToken = null;
+  const box = document.getElementById('log');
+  if (box) box.innerHTML = '<div class="empty">loading window…</div>';
+  try {
+    const d = await api(`api=logs&stream=${encodeURIComponent(s)}`
+      + (logWindow.from ? `&from=${logWindow.from}` : '')
+      + (logWindow.to ? `&to=${logWindow.to}` : ''));
+    if (s !== selRun) return;
+    logLines = d.events || [];
+    logToken = d.token || null;
+    const info = document.getElementById('t-info');
+    if (info) info.textContent = `${logLines.length} lines`;
+    paintLog();
+  } catch (e) {}
+}
+
+async function applyWindow() {
+  if (!selRun) return;
+  const f = document.getElementById('t-from').value;
+  const t = document.getElementById('t-to').value;
+  if (!f && !t) return clearWindow();
+  logWindow = {from: f ? Date.parse(f) : null, to: t ? Date.parse(t) : null};
+  await loadWindow();
+}
+
+function clearWindow() {
+  logWindow = null;
+  const f = document.getElementById('t-from'), t = document.getElementById('t-to');
+  if (f) f.value = ''; if (t) t.value = '';
+  const info = document.getElementById('t-info'); if (info) info.textContent = '';
+  const s = selRun; selRun = null; openRun(s);
+}
+
+async function jumpToLatest() {
+  if (!selRun) return;
+  const s = selRun;
+  logLines = []; logToken = null;
+  const box = document.getElementById('log');
+  if (box) box.innerHTML = '<div class="empty">jumping to latest…</div>';
+  try {
+    const d = await api(`api=logs&tail=1&stream=${encodeURIComponent(s)}`);
+    if (s !== selRun) return;
+    logLines = d.events || [];
+    logToken = d.token || null;
+    const f = document.getElementById('follow');
+    if (f) f.checked = true;
+    paintLog();
+  } catch (e) {}
+}
+
+async function pollLogs() {
+  if (!selRun || logWindow) return;      // a window is a fixed slice, not a live tail
+  const s = selRun;
+  try {
+    const d = await api(`api=logs&stream=${encodeURIComponent(s)}${logToken ? '&token=' + encodeURIComponent(logToken) : ''}`);
+    if (s !== selRun) return;
+    if (d.events && d.events.length) { logLines.push(...d.events); paintLog(); }
+    logToken = d.token || logToken;
+  } catch (e) {}
+}
+/* Export exactly what is on screen - the same filter, errors-only and window
+   the viewer is applying - so what you read is what you get. */
+function exportLog() {
+  if (!selRun) return;
+  const lines = visibleLines();
+  if (!lines.length) return;
+  const head = [
+    `# stream: ${selRun}`,
+    `# exported: ${new Date().toISOString()}`,
+    `# lines: ${lines.length} of ${logLines.length}`,
+    `# filter: ${(document.getElementById('logf') || {}).value || '(none)'}`,
+    `# errors only: ${(document.getElementById('errsonly') || {}).checked ? 'yes' : 'no'}`,
+    `# window: ${logWindow ? new Date(logWindow.from).toISOString() + ' .. ' + (logWindow.to ? new Date(logWindow.to).toISOString() : 'now') : '(all)'}`,
+    '',
+  ].join('\n');
+  const body = lines.map(l => `${new Date(l.ts).toISOString()}  ${l.msg.replace(/\s+$/, '')}`).join('\n');
+  const blob = new Blob([head + body + '\n'], {type: 'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${selRun.replace(/\//g, '_')}.log`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function visibleLines() {
+  const f = (document.getElementById('logf') || {}).value || '';
+  const errsOnly = (document.getElementById('errsonly') || {}).checked;
+  let out = logLines;
+  if (errsOnly) out = out.filter(l => ['ERROR', 'WARN'].includes(level(l.msg)));
+  if (f) out = out.filter(l => l.msg.toLowerCase().includes(f.toLowerCase()));
+  return out;
+}
+
+function paintLog() {
+  if (logView !== 'logs') return;      // Files is showing; do not repaint over it
+  const box = document.getElementById('log');
+  if (!box) return;
+  const errsOnly = (document.getElementById('errsonly') || {}).checked;
+  const shown = visibleLines();
+  const c = document.getElementById('lines');
+  if (c) c.textContent = `${shown.length}/${logLines.length}`;
+  const t = document.getElementById('logtitle');
+  if (t) t.textContent = selRun || 'no run selected';
+  if (!shown.length) {
+    box.innerHTML = `<div class="empty">${logLines.length
+      ? (errsOnly ? 'no errors or warnings in this run' : 'no lines match')
+      : 'no output yet'}</div>`;
+    return;
+  }
+  box.innerHTML = shown.slice(-4000).map(l =>
+    `<div class="ln lv-${level(l.msg)}"><span class="ts">${clock(l.ts)}</span><span class="m">${esc(l.msg)}</span></div>`).join('');
+  const fo = document.getElementById('follow');
+  if (fo && fo.checked) box.scrollTop = box.scrollHeight;
+}
+/* Files a run wrote, grouped by their S3 folder. */
+function setLogView(mode) {
+  logView = mode;
+  filesLoadedFor = null;          // always re-read when the tab is opened
+  const vl = document.getElementById('view-logs'), vf = document.getElementById('view-files');
+  if (vl) vl.classList.toggle('on', mode === 'logs');
+  if (vf) vf.classList.toggle('on', mode === 'files');
+  document.querySelectorAll('.logonly').forEach(e => e.style.display = mode === 'logs' ? '' : 'none');
+  document.querySelectorAll('.filesonly').forEach(e => e.style.display = mode === 'files' ? '' : 'none');
+  mode === 'logs' ? paintLog() : showFiles();
+}
+
+let filesCache = null;    // {stream, data} - repaint without re-reading S3
+
+/* The run's own files, listed the same way the storage browser lists a prefix.
+   Only fetches when the stream changed or Refresh was pressed; the two-second
+   poller repaints from cache, which is what used to make this unreadable. */
+async function showFiles(force) {
+  if (!selRun) return;
+  const box = document.getElementById('log');
+  if (!box) return;
+  if (filesCache && filesCache.stream === selRun && !force) return paintFiles(box);
+  if (filesBusy) return;
+  box.innerHTML = '<div class="empty">reading run output…</div>';
+  filesBusy = true;
+  try {
+    filesCache = {stream: selRun, data: await api(
+      `api=runfiles&stream=${encodeURIComponent(selRun)}`), read_ms: Date.now()};
+  } catch (e) {
+    box.innerHTML = '<div class="empty">could not read run output</div>';
+    return;
+  } finally { filesBusy = false; }
+  filesLoadedFor = selRun;
+  paintFiles(box);
+}
+
+function paintFiles(box) {
+  const d = filesCache.data;
+  const when = document.getElementById('files-when');
+  if (when) when.textContent = `read ${clock(filesCache.read_ms)}`;
+  if (!d.files.length) {
+    box.innerHTML = `<div class="empty">no objects written yet${
+      runIsLive(selRun) ? ' · press Refresh once it has been running a while' : ''}</div>`;
+    return;
+  }
+  const wrote = d.files.filter(f => !f.skipped).length;
+  const MAP_CAP = 50;
+  const allPm = d.files.filter(f => MAPPABLE.test(f.key)).map(f => f.key);
+  const pm = allPm.slice(0, MAP_CAP);
+  const rows = d.files.map(f => ({
+    key: f.key.replace(/^.*parameters-v3\//, ''),
+    full: f.key, mb: f.mb || 0, ts: f.ts, skipped: f.skipped,
+  }));
+  setTimeout(() => {
+    const a = document.getElementById('rf-addall');
+    if (a) a.onclick = e => { e.preventDefault(); addManyToMap(pm); };
+  }, 0);
+  box.innerHTML = `<div style="padding:12px 14px">
+    <div class="sub" style="display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;margin:0 0 10px">
+      <b style="color:var(--fg)">${d.count} object${d.count === 1 ? '' : 's'}</b>
+      <span><b style="color:var(--ok)">${wrote}</b> written · <b>${d.count - wrote}</b> already present</span>
+      <span style="flex:1"></span>
+      ${allPm.length ? `<a href="#" id="rf-addall" title="${
+        allPm.length > MAP_CAP ? `only the first ${MAP_CAP}, more than that will not render` : 'preview these on the map'
+      }">+ ${pm.length}${allPm.length > MAP_CAP ? ` of ${allPm.length}` : ''} to map</a>` : ''}
+    </div>
+    ${table('t-rf', [
+      {k:'key', label:'Key', render: r => `<span>${esc(r.key)}</span>`},
+      {k:'skipped', label:'', sortVal: r => (r.skipped ? 1 : 0), render: r => r.skipped
+        ? '<span class="pill s-NONE" title="already in S3, the pipeline left it alone">skip</span>'
+        : '<span class="pill s-SUCCESS" title="written by this run">put</span>'},
+      {k:'mb', label:'Size', num:true, render: r => r.mb ? r.mb.toFixed(1) + ' MB' : '-'},
+      {k:'ts', label:'Written', render: r => `<span class="muted">${clock(r.ts)}</span>`},
+      {k:'act', label:'', sortVal: r => r.key, render: r => objActions(r.full)},
+    ], rows, {default:{k:'key',dir:1}, empty:'no objects', maxHeight:'none'})}</div>`;
+}
+
+let map = null, protoAdded = false, mapLayers = [], styleUp = false;
+const PALETTE = ['#6d3ce8', '#0284c7', '#d97706', '#db2777', '#059669', '#7c3aed', '#ea580c'];
+
+/* Actions offered next to any S3 object. PMTiles go on the map; everything else
+   opens through a presigned URL. */
+const MAPPABLE = /\.(pmtiles|geojson|tif|tiff)$/i;
+
+function objActions(key) {
+  const k = esc(key);
+  return MAPPABLE.test(key)
+    ? `<a href="#" onclick="addToMap('${k}');return false">+ map</a>
+       <a href="#" onclick="openKey('${k}');return false" class="muted">open</a>`
+    : `<a href="#" onclick="openKey('${k}');return false">open</a>`;
+}
+
+function addToMap(key) {
+  if (!mapLayers.some(l => l.key === key)) pushLayer(key);
+  openDrawer();
+}
+function addManyToMap(keys) {
+  (keys || []).forEach(k => { if (!mapLayers.some(l => l.key === k)) pushLayer(k); });
+  openDrawer();
+}
+function pushLayer(key) {
+  mapLayers.push({
+    key,
+    id: 'L' + Math.random().toString(36).slice(2, 9),
+    kind: /\.pmtiles$/i.test(key) ? 'pmtiles'
+        : /\.geojson$/i.test(key) ? 'geojson' : 'raster',
+    label: key.split('/').pop().replace(/\.(pmtiles|geojson|tif|tiff)$/i, '') +
+           (key.includes('/SUBDISTRICT/') ? ' · sub' : '') +
+           (/\.geojson$/i.test(key) ? ' · geojson' : /\.(tif|tiff)$/i.test(key) ? ' · raster' : ''),
+    color: PALETTE[mapLayers.length % PALETTE.length],
+    visible: true, added: false, state: 'queued',
+  });
+}
+
+function openDrawer() {
+  document.getElementById('drawer').classList.remove('closed');
+  mountMap();
+  setTimeout(() => { if (map) map.resize(); }, 220);   // after the width transition
+}
+function closeDrawer() { document.getElementById('drawer').classList.add('closed'); }
+
+function mountMap() {
+  if (!map) {
+    if (!protoAdded && window.pmtiles && window.maplibregl) {
+      maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);
+      protoAdded = true;
+    }
+    map = new maplibregl.Map({
+      container: 'map', center: [79.5, 22.3], zoom: 3.6, attributionControl: false,
+      style: {version: 8, sources: {}, layers: [
+        {id: 'bg', type: 'background', paint: {'background-color': '#eceaf4'}}]},
+    });
+    map.addControl(new maplibregl.NavigationControl(), 'top-right');
+    map.addControl(new maplibregl.ScaleControl({unit: 'metric'}), 'bottom-left');
+    // Sources cannot be added before the style is up. Drive off the event and
+    // re-run the queue when it fires, rather than polling and giving up.
+    map.on('load', () => { styleUp = true; syncLayers(); });
+    map.on('error', e => {
+      const st = document.getElementById('m-status');
+      if (st) st.textContent = 'map error: ' + ((e && e.error && e.error.message) || 'unknown');
+    });
+    window._map = map;
+  }
+  paintLayerList();
+  syncLayers();
+}
+
+/* Each layer is fetched from S3 on demand through a presigned URL; this is the
+   per-layer readout of that fetch. */
+function layerState(l) {
+  const kind = `<span class="muted">${l.kind}</span>`;
+  if (l.state === 'queued')  return `${kind} <span class="muted">queued</span>`;
+  if (l.state === 'signing') return `${kind} <span class="spin"></span> <span style="color:var(--run)">presigning s3…</span>`;
+  if (l.state === 'loading') return `${kind} <span class="spin"></span> <span style="color:var(--run)">fetching${l.bytes ? ' ' + mb(l.bytes) : ''}…</span>`;
+  if (l.state === 'error')   return `${kind} <span style="color:var(--fail)">✕ ${esc(l.errMsg || 'failed')}</span>`;
+  const bits = [];
+  if (l.bytes) bits.push(mb(l.bytes));
+  if (l.features != null) bits.push(`${l.features} features`);
+  if (l.dims) bits.push(`${l.dims[0]}×${l.dims[1]}`);
+  if (l.zooms) bits.push(`z${l.zooms[0]}-${l.zooms[1]}`);
+  if (l.range) bits.push(`${l.range[0].toFixed(2)} - ${l.range[1].toFixed(2)}`);
+  if (l.nodataPct != null) bits.push(`${l.nodataPct.toFixed(0)}% nodata`);
+  if (l.ms) bits.push(`${(l.ms / 1000).toFixed(1)}s`);
+  const bad = (l.checks || []).length;
+  const verdict = bad
+    ? `<span style="color:var(--run)">⚠ ${esc(l.checks.join('; '))}</span>`
+    : `<span style="color:var(--ok)">✓ looks intact</span>`;
+  return `${kind} ${verdict}<br><span class="muted">${bits.join(' · ')}</span>`;
+}
+
+function paintLayerList() {
+  const box = document.getElementById('d-layers');
+  const cnt = document.getElementById('d-count');
+  if (cnt) cnt.textContent = mapLayers.length ? `${mapLayers.length} layer${mapLayers.length > 1 ? 's' : ''}` : '';
+  if (!box) return;
+  box.innerHTML = mapLayers.length ? mapLayers.map((l, i) => `
+    <div class="run" style="gap:4px">
+      <div style="display:flex;align-items:center;gap:7px">
+        <i style="width:11px;height:11px;border-radius:3px;background:${l.color};flex:0 0 auto"></i>
+        <b style="flex:1;word-break:break-all">${esc(l.label)}</b>
+      </div>
+      <div class="lstate">${layerState(l)}</div>
+      <div style="display:flex;gap:10px;align-items:center">
+        <label class="tog"><input type="checkbox" data-vis="${i}" ${l.visible ? 'checked' : ''}> show</label>
+        <a href="#" data-fit="${i}">zoom</a>
+        <a href="#" data-rm="${i}" style="color:var(--fail)">remove</a>
+      </div>
+    </div>`).join('')
+    : '<div class="empty" style="padding:18px">add layers from the storage browser or a run\'s file list</div>';
+
+  box.querySelectorAll('[data-vis]').forEach(c => c.onchange = () => {
+    const l = mapLayers[+c.dataset.vis];
+    l.visible = c.checked;
+    ['f', 'o'].forEach(sfx => {
+      if (map && map.getLayer(l.id + sfx))
+        map.setLayoutProperty(l.id + sfx, 'visibility', l.visible ? 'visible' : 'none');
+    });
+  });
+  box.querySelectorAll('[data-rm]').forEach(a => a.onclick = e => {
+    e.preventDefault();
+    const l = mapLayers.splice(+a.dataset.rm, 1)[0];
+    dropLayer(l);
+    paintLayerList();
+  });
+  box.querySelectorAll('[data-fit]').forEach(a => a.onclick = e => {
+    e.preventDefault();
+    const l = mapLayers[+a.dataset.fit];
+    if (l.bounds) map.fitBounds(l.bounds, {padding: 40});
+  });
+}
+
+function dropLayer(l) {
+  if (!map) return;
+  ['f', 'o'].forEach(sfx => { if (map.getLayer(l.id + sfx)) map.removeLayer(l.id + sfx); });
+  if (map.getSource(l.id)) map.removeSource(l.id);
+}
+
+async function syncLayers() {
+  const st = document.getElementById('m-status');
+  const pending = mapLayers.filter(l => !l.added);
+  if (!pending.length) { if (st) st.textContent = mapLayers.length ? `${mapLayers.length} layer(s)` : ''; return; }
+  if (!styleUp) {                       // the load handler calls us again
+    if (st) st.textContent = 'waiting for the map to initialise…';
+    return;
+  }
+  for (const l of pending) {
+    l.added = true;
+    const t0 = Date.now();
+    l.state = 'signing'; paintLayerList();
+    if (st) st.textContent = `presigning ${l.label}…`;
+    let url;
+    try { url = (await api(`api=presign&key=${encodeURIComponent(l.key)}`)).url; }
+    catch (e) {
+      l.error = true; l.state = 'error'; l.errMsg = 'presign failed';
+      paintLayerList(); continue;
+    }
+    l.state = 'loading'; paintLayerList();
+    if (st) st.textContent = `fetching ${l.label} from s3…`;
+    try {
+      if (l.kind === 'pmtiles') await addPmtiles(l, url);
+      else if (l.kind === 'geojson') await addGeojson(l, url);
+      else await addRaster(l, url);
+      l.state = 'ready';
+      l.ms = Date.now() - t0;
+      if (l.bounds && mapLayers.filter(x => x.state === 'ready').length === 1)
+        map.fitBounds(l.bounds, {padding: 40});
+    } catch (e) {
+      // A file that will not parse is the clearest corruption signal available.
+      l.error = true; l.state = 'error';
+      l.errMsg = `${e.message}, file may be truncated or corrupt`;
+    }
+    paintLayerList();
+  }
+  const ok = mapLayers.filter(l => l.state === 'ready').length;
+  const bad = mapLayers.filter(l => l.state === 'error').length;
+  if (st) st.textContent = `${ok} of ${mapLayers.length} loaded from s3`
+    + (bad ? ` · ${bad} failed` : '');
+}
+
+function attachPopup(l, layerId) {
+  map.on('click', layerId, e => {
+    const pr = e.features[0].properties;
+    new maplibregl.Popup({maxWidth: '320px'}).setLngLat(e.lngLat)
+      .setHTML(`<b style="color:${l.color}">${esc(l.label)}</b><br>` +
+        Object.entries(pr).slice(0, 14)
+          .map(([k, v]) => `${esc(k)}: <b>${esc(typeof v === 'number' ? (+v).toFixed(3) : v)}</b>`)
+          .join('<br>')).addTo(map);
+  });
+  map.on('mouseenter', layerId, () => map.getCanvas().style.cursor = 'pointer');
+  map.on('mouseleave', layerId, () => map.getCanvas().style.cursor = '');
+}
+
+async function addPmtiles(l, url) {
+  try {
+    const hdr = await new pmtiles.PMTiles(url).getHeader();
+    l.bounds = [[hdr.minLon, hdr.minLat], [hdr.maxLon, hdr.maxLat]];
+    l.zooms = [hdr.minZoom, hdr.maxZoom];
+    l.checks = [];
+    if (hdr.minLon === hdr.maxLon || hdr.minLat === hdr.maxLat)
+      l.checks.push('zero-area bounds');
+    if (hdr.maxZoom === 0) l.checks.push('only zoom 0');
+  } catch (e) { throw new Error('unreadable pmtiles header'); }
+  if (!map.getSource(l.id)) map.addSource(l.id, {type: 'vector', url: 'pmtiles://' + url});
+  // tippecanoe writes these archives with -l zcta
+  map.addLayer({id: l.id + 'f', type: 'fill', source: l.id, 'source-layer': 'zcta',
+    paint: {'fill-color': l.color, 'fill-opacity': 0.45}});
+  map.addLayer({id: l.id + 'o', type: 'line', source: l.id, 'source-layer': 'zcta',
+    paint: {'line-color': l.color, 'line-width': 0.7}});
+  attachPopup(l, l.id + 'f');
+}
+
+async function addGeojson(l, url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`s3 returned ${resp.status}`);
+  const text = await resp.text();
+  l.bytes = text.length;
+  const gj = JSON.parse(text);
+  l.features = (gj.features || [gj]).length;
+  const b = new maplibregl.LngLatBounds();
+  const walk = a => Array.isArray(a[0]) ? a.forEach(walk) : b.extend(a);
+  (gj.features || [gj]).forEach(f => f.geometry && walk(f.geometry.coordinates));
+  if (!b.isEmpty()) l.bounds = [b.getSouthWest().toArray(), b.getNorthEast().toArray()];
+
+  // Integrity: an empty collection, or zonal stats that came out null for every
+  // feature, is what a broken upstream run looks like.
+  l.checks = [];
+  const feats = gj.features || [];
+  if (!feats.length) l.checks.push('no features');
+  if (b.isEmpty()) l.checks.push('no usable geometry');
+  const STAT = ['mean', 'min', 'max', 'median', 'sum', 'count'];
+  const present = feats.length
+    ? STAT.filter(k => feats.some(f => f.properties && k in f.properties)) : [];
+  if (present.length) {
+    const nulls = feats.filter(f => present.every(k => {
+      const v = f.properties[k];
+      return v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v));
+    })).length;
+    l.nullPct = 100 * nulls / feats.length;
+    if (nulls === feats.length) l.checks.push('every feature has null stats');
+    else if (l.nullPct > 50) l.checks.push(`${l.nullPct.toFixed(0)}% of features have null stats`);
+  }
+
+  map.addSource(l.id, {type: 'geojson', data: gj});
+  map.addLayer({id: l.id + 'f', type: 'fill', source: l.id,
+    paint: {'fill-color': l.color, 'fill-opacity': 0.4}});
+  map.addLayer({id: l.id + 'o', type: 'line', source: l.id,
+    paint: {'line-color': l.color, 'line-width': 0.7}});
+  attachPopup(l, l.id + 'f');
+}
+
+const merc2lat = y => 180 / Math.PI * (2 * Math.atan(Math.exp(y / 20037508.34 * Math.PI)) - Math.PI / 2);
+
+/* viridis-ish ramp */
+function ramp(t) {
+  const stops = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+  t = Math.max(0, Math.min(1, t));
+  const x = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+  return stops[i].map((c, k) => Math.round(c + (stops[i + 1][k] - c) * f));
+}
+
+/* MapLibre has no GeoTIFF source, and full-resolution COGs are tens of MB, so
+   the overview is decoded client-side, colour-ramped onto a canvas, and pinned
+   as an image source to the raster's own bounding box. */
+async function addRaster(l, url) {
+  if (!window.GeoTIFF) throw new Error('geotiff.js unavailable');
+  const img = await (await GeoTIFF.fromUrl(url)).getImage();
+  const [w, h] = [img.getWidth(), img.getHeight()];
+  l.dims = [w, h];
+  const scale = Math.min(1, 1024 / Math.max(w, h));
+  const ow = Math.max(1, Math.round(w * scale)), oh = Math.max(1, Math.round(h * scale));
+  const data = (await img.readRasters({width: ow, height: oh, samples: [0]}))[0];
+
+  let bbox = img.getBoundingBox();               // [minX, minY, maxX, maxY]
+  const epsg = (img.geoKeys && img.geoKeys.ProjectedCSTypeGeoKey) || 4326;
+  if (epsg === 3857) bbox = bbox.map((v, i) => i % 2 ? merc2lat(v) : v / 20037508.34 * 180);
+
+  let lo = Infinity, hi = -Infinity, valid = 0;
+  for (const v of data) {
+    if (Number.isFinite(v) && v > -9998) { valid++; if (v < lo) lo = v; if (v > hi) hi = v; }
+  }
+  l.nodataPct = 100 * (1 - valid / data.length);
+  l.checks = [];
+  if (!valid) l.checks.push('every pixel is nodata');
+  else if (l.nodataPct > 99) l.checks.push(`${l.nodataPct.toFixed(1)}% nodata`);
+  if (valid && lo === hi) l.checks.push(`constant value ${lo}`);
+  if (Math.min(w, h) < 16) l.checks.push(`suspiciously small (${w}x${h})`);
+  if (!Number.isFinite(lo) || hi === lo) { lo = 0; hi = 1; }
+
+  const cv = document.createElement('canvas');
+  cv.width = ow; cv.height = oh;
+  const im = cv.getContext('2d').createImageData(ow, oh);
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i], bad = !Number.isFinite(v) || v <= -9998;
+    const [r, g, bl] = ramp(bad ? 0 : (v - lo) / (hi - lo));
+    im.data[i * 4] = r; im.data[i * 4 + 1] = g; im.data[i * 4 + 2] = bl;
+    im.data[i * 4 + 3] = bad ? 0 : 205;
+  }
+  cv.getContext('2d').putImageData(im, 0, 0);
+
+  l.bounds = [[bbox[0], bbox[1]], [bbox[2], bbox[3]]];
+  l.range = [lo, hi];
+  map.addSource(l.id, {type: 'image', url: cv.toDataURL(),
+    coordinates: [[bbox[0], bbox[3]], [bbox[2], bbox[3]], [bbox[2], bbox[1]], [bbox[0], bbox[1]]]});
+  map.addLayer({id: l.id + 'f', type: 'raster', source: l.id, paint: {'raster-opacity': 0.85}});
+}
+
+async function openKey(key) {
+  try {
+    const d = await api(`api=presign&key=${encodeURIComponent(key)}`);
+    window.open(d.url, '_blank');
+  } catch (e) { alert('could not presign that key'); }
+}
+
+document.getElementById('mapbtn').onclick = () =>
+  document.getElementById('drawer').classList.contains('closed') ? openDrawer() : closeDrawer();
+document.getElementById('d-close').onclick = e => { e.preventDefault(); closeDrawer(); };
+document.getElementById('d-clear').onclick = e => {
+  e.preventDefault();
+  mapLayers.forEach(dropLayer);
+  mapLayers = [];
+  paintLayerList();
+};
+
+/* ---------- router + polling ---------- */
+function route() { return (location.hash.replace(/^#/, '').split('?')[0]) || '/'; }
+/* render() replaces the whole view every few seconds, which collapses any open
+   <details>. Remember which are open and restore them. */
+function rememberOpen() {
+  const open = new Set();
+  document.querySelectorAll('details[data-k]').forEach(d => d.open && open.add(d.dataset.k));
+  return open;
+}
+
+function render() {
+  const wasOpen = rememberOpen();
+  const r = route();
+  const navFor = r === '/p' ? '/' : r;
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('sel', a.dataset.r === navFor));
+  document.getElementById('view').innerHTML = (routes[r] || routes['/'])();
+  document.querySelectorAll('details[data-k]').forEach(d => {
+    if (wasOpen.has(d.dataset.k)) d.open = true;
+  });
+  // The route markup was just replaced, so restore whichever pane was showing;
+  // otherwise Files silently reverts to the log view within one poll.
+  if (r === '/runs' && selRun) setLogView(logView);
+}
+window.addEventListener('hashchange', () => {
+  if (route() !== '/runs') selRun = null;
+  render();
+});
+
+async function sync() {
+  try {
+    state = await api('api=state');
+    document.getElementById('pulse').style.background = 'var(--ok)';
+  } catch (e) { document.getElementById('pulse').style.background = 'var(--fail)'; return; }
+  window._prefix = state.data_prefix || 'dicra-dev/parameters-v3';
+  document.getElementById('m-stack').textContent = state.stack;
+  document.getElementById('m-region').textContent = state.region;
+  document.getElementById('m-clock').textContent = clock(state.now_ms);
+  if (['/','/p','/runs','/schedule','/stack','/builds'].includes(route())) render();
+}
+document.getElementById('yr').textContent = new Date().getFullYear();
+document.getElementById('signout').onclick = async e => {
+  e.preventDefault();
+  await fetch('?api=logout', {credentials: 'same-origin'});
+  location.reload();
+};
+
+sync(); render();
+setInterval(() => {
+  tick--;
+  if (tick <= 0) { tick = 5; sync(); }
+  document.getElementById('m-tick').textContent = `sync ${tick}s`;
+}, 1000);
+function runIsLive(stream) {
+  if (!state) return false;
+  return state.pipelines.some(p => p.runs.some(r =>
+    r.stream === stream && (r.status === 'RUNNING' || r.status === 'STARTING')));
+}
+
+setInterval(() => {
+  if (route() === '/runs' && logView === 'logs') pollLogs();
+  else if (route() === '/builds') pollBuild();
+}, 2000);
+</script></body></html>

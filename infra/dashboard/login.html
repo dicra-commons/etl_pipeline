@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>DiCRA · sign in</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236d3ce8'/%3E%3Cpath d='M8 21c4-9 12-9 16 0' stroke='%23ffffff' stroke-width='2.6' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='11' r='2.6' fill='%23c4b5fd'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#f4f3fa; --panel:#ffffff; --line:#e9e6f4; --fg:#1b1832;
+    --dim:#6b6786; --faint:#9d99b4; --accent:#6d3ce8; --fail:#e11d48;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);
+       font:14px/1.55 var(--sans);display:flex;flex-direction:column;
+       align-items:center;justify-content:center;gap:22px;padding:24px;
+       -webkit-font-smoothing:antialiased;position:relative;overflow-x:hidden}
+  /* Same drifting violet fields as the dashboard, so sign-in and the app
+     read as one product rather than two. */
+  body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:
+      radial-gradient(56% 42% at 12% -6%, rgba(139,92,246,.22), transparent 62%),
+      radial-gradient(48% 36% at 92% 4%, rgba(96,165,250,.16), transparent 64%),
+      radial-gradient(62% 46% at 50% 106%, rgba(236,153,75,.11), transparent 62%)}
+  .mark,form,footer{position:relative;z-index:1}
+  .mark{display:flex;flex-direction:column;align-items:center;gap:9px}
+  form{background:var(--panel);border:1px solid var(--line);border-radius:18px;
+       padding:28px;width:100%;max-width:360px;
+       box-shadow:0 20px 44px -14px rgba(70,44,140,.26), 0 6px 16px -6px rgba(70,44,140,.13)}
+  label{display:block;font:600 10px/1.6 var(--sans);letter-spacing:.11em;
+        text-transform:uppercase;color:var(--dim);margin-bottom:8px}
+  input{width:100%;background:#fbfafe;border:1px solid var(--line);color:var(--fg);
+        border-radius:10px;padding:12px 14px;font:14px var(--mono);outline:none;
+        transition:border-color .18s,box-shadow .18s}
+  input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(109,60,232,.15)}
+  button{width:100%;margin-top:15px;border:none;color:#fff;
+         background:linear-gradient(135deg,#7c3aed,#6d3ce8 60%,#5b21b6);
+         border-radius:10px;padding:12px;font:600 14px var(--sans);cursor:pointer;
+         box-shadow:0 8px 20px -7px rgba(109,60,232,.65);transition:filter .18s,box-shadow .18s}
+  button:hover{filter:brightness(1.07);box-shadow:0 12px 28px -8px rgba(109,60,232,.75)}
+  button:disabled{opacity:.5;cursor:default;box-shadow:none}
+  .err{color:var(--fail);font:12px var(--mono);margin-top:11px;min-height:16px}
+  footer{color:var(--faint);font:11px/1.8 var(--mono);text-align:center}
+  footer a{color:var(--dim);text-decoration:none}
+  footer a:hover{color:var(--accent)}
+</style></head><body>
+
+<div class="mark">
+  <img src="?api=logo&name=dicra&ink=%231b1832" alt="DiCRA" style="height:34px;width:auto">
+  <span style="font:11px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--faint)">pipeline control</span>
+</div>
+
+<form id="f" autocomplete="off">
+  <label for="pw">Access key</label>
+  <input id="pw" type="password" autofocus autocomplete="current-password"
+         placeholder="enter the dashboard secret">
+  <button id="go" type="submit">Sign in</button>
+  <div class="err" id="err"></div>
+</form>
+
+<footer>
+  Data in Climate Resilient Agriculture<br>
+  <span style="display:inline-flex;align-items:center;gap:14px;margin:8px 0 6px">
+    <a href="https://www.nabard.org" target="_blank" rel="noopener noreferrer"><img src="?api=logo&name=nabard&ink=%236b6786" alt="NABARD" style="height:26px;opacity:.8"></a>
+    <a href="https://misteo.co" target="_blank" rel="noopener noreferrer"><img src="?api=logo&name=misteo&ink=%236b6786" alt="Misteo" style="height:13px;opacity:.8"></a>
+  </span><br>
+  &copy; <span id="yr"></span> DiCRA
+</footer>
+
+<script>
+document.getElementById('yr').textContent = new Date().getFullYear();
+const f = document.getElementById('f'), err = document.getElementById('err'), go = document.getElementById('go');
+f.onsubmit = async e => {
+  e.preventDefault();
+  const pw = document.getElementById('pw').value;
+  if (!pw) return;
+  go.disabled = true; go.textContent = 'checking…'; err.textContent = '';
+  try {
+    // The secret is POSTed and exchanged for an HttpOnly cookie, so it never
+    // lands in the URL, browser history or a referrer header.
+    const r = await fetch(`?api=login&password=${encodeURIComponent(pw)}`,
+                          {method: 'POST', credentials: 'same-origin'});
+    if (!r.ok) throw new Error((await r.json()).error || 'sign in failed');
+    location.replace(location.pathname);
+  } catch (ex) {
+    err.textContent = ex.message;
+    go.disabled = false; go.textContent = 'Sign in';
+  }
+};
+</script></body></html>

@@ -1,0 +1,9 @@
+.git
+.env
+*.pyc
+__pycache__/
+infra/
+# synced from S3 at container start, not baked into the image
+geojsons/
+logs/
+*.zip

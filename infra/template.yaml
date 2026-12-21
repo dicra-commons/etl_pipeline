@@ -1,0 +1,2498 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  DiCRA ETL pipelines, scheduled long-running Fargate jobs (ERA5, MODIS LST,
+  Sentinel-2, Sentinel-5P, SMAP), S3-backed env bootstrap, CloudWatch logs,
+  CodeBuild image builds, and a realtime ops dashboard on a Lambda Function URL.
+
+Parameters:
+  ClusterArn:
+    Type: String
+    Default: arn:aws:ecs:ap-south-1:123456789012:cluster/dicra-cluster
+    Description: Existing ECS cluster to run the jobs on.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-09f21975f162c5be7
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >
+      Public subnets. This VPC has no NAT gateway, so tasks need a public IP to
+      reach GEE / CDS / MOSDAC.
+  DataBucket:
+    Type: String
+    Default: dicratiler
+    Description: Bucket the pipelines read and write rasters/vectors/zarr into.
+  DataPrefix:
+    Type: String
+    Default: dicra-dev/parameters-v3
+  ImageTag:
+    Type: String
+    Default: latest
+  SchedulesState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+  SourceRepoUrl:
+    Type: String
+    Default: https://github.com/dicra-commons/etl_pipeline
+    Description: Repo CodeBuild watches for pushes.
+  ThiPrefix:
+    Type: String
+    Default: dicra-dev/livestock_thi
+    Description: >
+      Prefix the THI pipelines write to. Separate from DataPrefix because THI
+      sits beside parameters-v3 rather than inside it. Must track the default in
+      era5_thi_pipeline.py / gfs_thi_pipeline.py: if the grant and the code
+      disagree, every THI upload fails with AccessDenied.
+  StacOpenSearchSecretArn:
+    Type: String
+    Default: arn:aws:secretsmanager:ap-south-1:123456789012:secret:dicra/stac/opensearch-AbCdEf
+    Description: Secret holding OPENSEARCH_PASSWORD for STAC registration.
+  SourceBranch:
+    Type: String
+    Default: main
+  EnableGitHubCI:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Build on every push. Needs a one-time GitHub connection in this account
+      (aws codebuild import-source-credentials), otherwise the stack fails.
+  DashboardToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Shared secret required as ?t=<token> to open the dashboard.
+
+Conditions:
+  EnableGitHubCI: !Equals [!Ref EnableGitHubCI, 'true']
+
+Resources:
+
+  # config
+  # Holds the .env and the GEE service-account key that entrypoint.sh pulls at
+  # container start, plus the CodeBuild source tree.
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub dicra-etl-config-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: {Status: Enabled}
+
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ConfigBucket.Arn
+              - !Sub '${ConfigBucket.Arn}/*'
+            Condition: {Bool: {'aws:SecureTransport': false}}
+
+  EcrRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: dicra-etl-pipeline
+      ImageScanningConfiguration: {ScanOnPush: true}
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep last 10",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+            "action":{"type":"expire"}}]}
+
+  # ECS task execution role cannot create log groups, so it is made here.
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /dicra/etl
+      RetentionInDays: !Ref LogRetentionDays
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DiCRA ETL tasks - egress only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Outbound to GEE, CDS, MOSDAC, S3
+      Tags: [{Key: Name, Value: dicra-etl-tasks}]
+
+  # roles
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        # The only permission change for STAC registration: lets ECS inject
+        # OPENSEARCH_PASSWORD into the container. Scoped to that one secret by
+        # full ARN - not the path, not a wildcard - so it cannot reach any other
+        # secret in the account.
+        - PolicyName: dicra-etl-stac-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref StacOpenSearchSecretArn
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: dicra-etl-task
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Pipeline outputs: COGs, GeoJSON, PMTiles, zarr stores.
+              # THI is the exception to the parameters-v3 prefix: it writes its
+              # rasters and zarr store under livestock_thi/ instead.
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload]
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucket}/${DataPrefix}/*
+                  - !Sub arn:aws:s3:::${DataBucket}/${ThiPrefix}/*
+              # s3fs/zarr probe the bucket root, so listing is not prefix-scoped.
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub arn:aws:s3:::${DataBucket}
+              # Read + presign map tiles and previews. Scoped to the data
+              # prefixes: anyone holding the dashboard token can fetch these.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucket}/${DataPrefix}/*
+                  - !Sub arn:aws:s3:::${DataBucket}/${ThiPrefix}/*
+              # the precomputed coverage index
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${ConfigBucket.Arn}/cache/*'
+              # Env bootstrap.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${ConfigBucket.Arn}/etl/*'
+                  # Boundary geojsons are synced from S3 at container start
+                  # rather than baked in, so a boundary change needs no rebuild.
+                  - !Sub '${ConfigBucket.Arn}/geojsons/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ConfigBucket.Arn
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref AWS::AccountId}}
+      Policies:
+        - PolicyName: run-etl-tasks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: '*'
+                Condition: {ArnLike: {'ecs:cluster': !Ref ClusterArn}}
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt TaskRole.Arn, !GetAtt TaskExecutionRole.Arn]
+                Condition: {StringLike: {'iam:PassedToService': ecs-tasks.amazonaws.com}}
+
+  # task definitions
+  Era5TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-era5
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '8192'          # era5 cannot shard, so parallelism is per-core here.
+      Memory: '32768'      # 47% of the run is CPU-bound: 8 halves wall clock at
+                           # about the same vCPU-hours; 16 costs 64% more for 25%.
+      EphemeralStorage: {SizeInGiB: 80}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: era5}
+            - {Name: PERIOD, Value: current}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '28800'}
+            - {Name: SHARD_COUNT, Value: '1'}   # single India-wide CDS request set; queue wait dominates
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # Stated here rather than left to the code: these size pools against the
+            # task's vCPU, and a container cannot read that from os.cpu_count().
+            - {Name: CDS_WORKERS, Value: '4'}     # CDS rejects more in flight
+            - {Name: ZONAL_WORKERS, Value: '8'}   # 8 vCPU; sizes a process pool
+            - {Name: ZARR_WORKERS, Value: '24'}   # network-bound, not CPU-bound
+            - {Name: UPLOAD_WORKERS, Value: '32'}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: era5
+
+  SmapTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-smap
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '4096'          # each shard is single-threaded; extra vCPU would idle
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 60}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: smap}
+            - {Name: PERIOD, Value: current}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '21600'}
+            - {Name: SHARD_COUNT, Value: '1'}   # 479s end to end; shards would re-download the India-wide inputs each
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: smap
+
+  FirmsTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-firms
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      # The download is serial by design (the FIRMS API rate-limits and a 429
+      # costs a 60s backoff), but the 36-state clip runs on a thread pool whose
+      # work is nearly all GDAL, shapely, tippecanoe and S3 - all outside the
+      # GIL - so vCPU is used. 4 is matched to FIRE_WORKERS=8.
+      Cpu: '4096'
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 40}   # one month of India-wide points plus tiles
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: firms}
+            # Firing on 1 January, "current" would be a year one day old;
+            # "previous" is the year that just finished.
+            - {Name: PERIOD, Value: previous}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '10800'}
+            - {Name: SHARD_COUNT, Value: '1'}   # one India-wide download feeds every state; shards would re-fetch it
+            - {Name: FIRE_WORKERS, Value: '8'}
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: firms
+
+  ThiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-thi
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      # 8 GB was OOM-killed: GFS holds 25 GRIB hours and resamples them to
+      # ~0.009 deg, about 11M pixels a slice, which is the memory peak.
+      # 4 vCPU because that 1 km warp is the one genuinely parallel step and was
+      # 43% of the run; at Fargate rates this costs about the same as 2 vCPU for
+      # half the wall clock.
+      Cpu: '4096'
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 30}
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: thi}
+            - {Name: PERIOD, Value: current}   # unused: THI takes no date window
+            - {Name: MAX_RUNTIME_SECONDS, Value: '10800'}
+            - {Name: SHARD_COUNT, Value: '1'}   # one India-wide grid; nothing to shard on
+            - {Name: GFS_WORKERS, Value: '6'}   # NOMADS throttles; 6 measured 3.9x faster than serial
+            # os.cpu_count() inside Fargate reports the HOST's cores, not this
+            # task's vCPU, so the warp thread count is pinned rather than probed.
+            - {Name: WARP_THREADS, Value: '4'}
+            - {Name: GDAL_NUM_THREADS, Value: ALL_CPUS}
+            - {Name: GDAL_CACHEMAX, Value: '2048'}
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: thi
+
+  # On-demand only, never scheduled. Registers files that were already in S3
+  # before the pipelines began registering their own writes. It is a dry run
+  # unless the task is given --execute. Sized small on purpose: it lists S3 and
+  # writes catalog items, it runs no model code.
+  StacBackfillTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-stac-backfill
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      EphemeralStorage: {SizeInGiB: 21}   # Fargate's floor; nothing is downloaded
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: stac_backfill}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '43200'}   # 12h: a wide scope is slow by design
+            - {Name: SHARD_COUNT, Value: '1'}
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: stac-backfill
+
+  LstTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-lst
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '2048'          # each shard is single-threaded; extra vCPU would idle
+      Memory: '8192'
+      EphemeralStorage: {SizeInGiB: 40}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: lst}
+            - {Name: PERIOD, Value: current}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '10800'}
+            - {Name: SHARD_COUNT, Value: '8'}   # 36 states round-robin over 8 shards
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: lst
+
+  Sentinel5pTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-sentinel5p
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '2048'          # each shard is single-threaded; extra vCPU would idle
+      Memory: '8192'
+      EphemeralStorage: {SizeInGiB: 40}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: sentinel5p}
+            - {Name: PERIOD, Value: current}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '10800'}
+            - {Name: SHARD_COUNT, Value: '8'}   # 36 states round-robin over 8 shards
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            - {Name: PRODUCT_WORKERS, Value: '3'}   # 2 vCPU, GEE-bound
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: sentinel5p
+
+  Sentinel2TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-sentinel2
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      # 8 shards x 4 vCPU is 32, past this account's Fargate vCPU quota (~28,
+      # with ~4 already used by the cluster's services), so the last two shards
+      # failed to launch and 9 states went missing with no error surfaced.
+      # 8 x 2 = 16 leaves headroom; the band pool is mostly waiting on GEE.
+      Cpu: '2048'
+      # Memory was never the quota constraint - only vCPU is - and 8GB OOM-killed
+      # a shard: geedim buffers ~32 tiles per band and several bands are in flight.
+      # 2 vCPU permits up to 16GB, so take it.
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 60}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: sentinel2}
+            - {Name: PERIOD, Value: current}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '21600'}
+            - {Name: SHARD_COUNT, Value: '8'}   # 36 states x 9 indices, geedim-tiled downloads
+            - {Name: BAND_WORKERS, Value: '2'}   # 2 bands at once; each buffers tiles
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: sentinel2
+
+  Sentinel2SubmitTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-sentinel2_submit
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'          # each shard is single-threaded; extra vCPU would idle
+      Memory: '4096'
+      EphemeralStorage: {SizeInGiB: 21}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: sentinel2_submit}
+            - {Name: PERIOD, Value: previous}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '7200'}
+            - {Name: SHARD_COUNT, Value: '1'}   # Drive fallback phase 1; dispatches ee.batch tasks only
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: sentinel2_submit
+
+  Sentinel2ProcessTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-sentinel2_process
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '4096'          # each shard is single-threaded; extra vCPU would idle
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 120}   # 21 is Fargate's floor
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: sentinel2_process}
+            - {Name: PERIOD, Value: previous}
+            - {Name: MAX_RUNTIME_SECONDS, Value: '28800'}
+            - {Name: SHARD_COUNT, Value: '1'}   # Drive fallback phase 2; ingests ~324 GeoTIFFs from Drive
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            # STAC catalog registration. STAC_REGISTER is the switch: without it the
+            # pipelines behave exactly as before. Writes go straight to the catalog
+            # database inside the VPC, never through the public read-only API.
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            # Never an Environment value: that would put the password in the task
+            # definition, where anyone with ecs:DescribeTaskDefinition can read it.
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: sentinel2_process
+
+  DppdTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: dicra-etl-dppd
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      # The trend is fitted one pixel at a time in a Python loop, so a task uses
+      # one core however many it is given: the run is split by state instead, and
+      # the vCPU here only serves gdalwarp and tippecanoe. Memory is the limit that
+      # matters. A state's whole monthly history is held at once, and the widest
+      # grid (Andaman and Nicobar, 7709 x 2306) peaked at 10.1 GB with ten years
+      # of months and grows by about 0.9 GB a year.
+      # ponytail: 16 GB is the most 2 vCPU can have. Go to 4 vCPU and 30 GB
+      # when that history passes 170 months, around 2030.
+      Cpu: '2048'
+      Memory: '16384'
+      EphemeralStorage: {SizeInGiB: 40}
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: etl
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}:${ImageTag}
+          Essential: true
+          Environment:
+            - {Name: PIPELINE, Value: dppd}
+            # "current" is the half-year the run opens: a run on 1 January 2027
+            # writes 20270101 from the history up to December 2026.
+            - {Name: PERIOD, Value: current}
+            # Measured on Fargate: 0.9 ms a fit at 500 m (Kerala), 0.54 ms on the
+            # shorter Andaman history, about a fifth on top for reading and
+            # writing. That is near 17 CPU hours for the country and an estimated
+            # 3 to 4 hours for the largest shard.
+            - {Name: MAX_RUNTIME_SECONDS, Value: '28800'}
+            - {Name: SHARD_COUNT, Value: '8'}
+            # One index at a time. Two threads share one core here and gain
+            # nothing, and they would hold two states' histories in memory.
+            - {Name: BAND_WORKERS, Value: '1'}
+            - {Name: CONFIG_BUCKET, Value: !Ref ConfigBucket}
+            - {Name: CONFIG_PREFIX, Value: etl}
+            - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+            - {Name: BASE_DIR, Value: /data}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: S3_BUCKET_NAME, Value: !Ref DataBucket}
+            - {Name: S3_PREFIX, Value: !Ref DataPrefix}
+            - {Name: CLOUD_TARGET, Value: s3}
+            - {Name: STAC_REGISTER, Value: 'true'}
+            - {Name: STAC_TARGET, Value: opensearch}
+            - {Name: OPENSEARCH_HOST, Value: 'https://10.1.0.5:9200'}
+            - {Name: OPENSEARCH_SSL_REJECT_UNAUTHORIZED, Value: 'false'}
+            - {Name: OPENSEARCH_USERNAME, Value: admin}
+            - {Name: ASSET_BASE_URL, Value: 'https://d3jnlkrsl22dlr.cloudfront.net/dicra-dev/parameters-v3'}
+            - {Name: LAYER_CONFIG_URL, Value: 'https://dicra.nabard.org/api/v2/getlayerconfig'}
+          Secrets:
+            - Name: OPENSEARCH_PASSWORD
+              ValueFrom: !Sub '${StacOpenSearchSecretArn}:OPENSEARCH_PASSWORD::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: dppd
+
+  # schedules
+  # Universal target: Input is the ECS RunTask request in Scheduler's PascalCase
+  # shape, NOT the camelCase of the ECS API reference.
+  Era5Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-era5
+      Description: DiCRA era5 - current month
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 7 * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Era5TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  SmapSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-smap
+      Description: DiCRA smap - previous month
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 3 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref SmapTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  FirmsSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-firms
+      Description: DiCRA firms - fire events for the year just ended (runs once a year)
+      State: !Ref SchedulesState
+      # 1 January, once a year. 07:00 keeps it clear of the month-end jobs that
+      # also run that morning, so the Fargate vCPU quota is never contended.
+      ScheduleExpression: cron(0 7 1 1 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref FirmsTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  ThiSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-thi
+      Description: DiCRA THI - livestock heat stress, daily
+      State: !Ref SchedulesState
+      # Daily at 06:30 IST = 01:00 UTC. The GFS 00z run this needs is the
+      # PREVIOUS day's, which has been published for hours by then, so the job
+      # never races the model.
+      ScheduleExpression: cron(30 6 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref ThiTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard0Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-0
+      Description: DiCRA lst - previous month - shard 0 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard1Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-1
+      Description: DiCRA lst - previous month - shard 1 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "1"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard2Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-2
+      Description: DiCRA lst - previous month - shard 2 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "2"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard3Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-3
+      Description: DiCRA lst - previous month - shard 3 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "3"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard4Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-4
+      Description: DiCRA lst - previous month - shard 4 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "4"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard5Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-5
+      Description: DiCRA lst - previous month - shard 5 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "5"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard6Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-6
+      Description: DiCRA lst - previous month - shard 6 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "6"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  LstShard7Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-lst-7
+      Description: DiCRA lst - previous month - shard 7 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 1 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "7"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref LstTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard0Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-0
+      Description: DiCRA sentinel5p - previous month - shard 0 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard1Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-1
+      Description: DiCRA sentinel5p - previous month - shard 1 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "1"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard2Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-2
+      Description: DiCRA sentinel5p - previous month - shard 2 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "2"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard3Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-3
+      Description: DiCRA sentinel5p - previous month - shard 3 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "3"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard4Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-4
+      Description: DiCRA sentinel5p - previous month - shard 4 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "4"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard5Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-5
+      Description: DiCRA sentinel5p - previous month - shard 5 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "5"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard6Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-6
+      Description: DiCRA sentinel5p - previous month - shard 6 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "6"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel5pShard7Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel5p-7
+      Description: DiCRA sentinel5p - previous month - shard 7 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 5 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "7"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel5pTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard0Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-0
+      Description: DiCRA sentinel2 - previous month - shard 0 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard1Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-1
+      Description: DiCRA sentinel2 - previous month - shard 1 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "1"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard2Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-2
+      Description: DiCRA sentinel2 - previous month - shard 2 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "2"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard3Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-3
+      Description: DiCRA sentinel2 - previous month - shard 3 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "3"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard4Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-4
+      Description: DiCRA sentinel2 - previous month - shard 4 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "4"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard5Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-5
+      Description: DiCRA sentinel2 - previous month - shard 5 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "5"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard6Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-6
+      Description: DiCRA sentinel2 - previous month - shard 6 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "6"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  Sentinel2Shard7Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-sentinel2-7
+      Description: DiCRA sentinel2 - previous month - shard 7 of 8
+      State: !Ref SchedulesState
+      ScheduleExpression: cron(0 9 L * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "7"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref Sentinel2TaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  # image builds
+  # Builds the image in the cloud, so no local Docker daemon is needed.
+  # Source is synced to s3://<ConfigBucket>/build/source/ by infra/deploy.sh.
+  DppdShard0Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-0
+      Description: DiCRA dppd - trend score for the half-year - shard 0 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "0"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard1Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-1
+      Description: DiCRA dppd - trend score for the half-year - shard 1 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "1"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard2Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-2
+      Description: DiCRA dppd - trend score for the half-year - shard 2 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "2"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard3Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-3
+      Description: DiCRA dppd - trend score for the half-year - shard 3 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "3"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard4Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-4
+      Description: DiCRA dppd - trend score for the half-year - shard 4 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "4"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard5Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-5
+      Description: DiCRA dppd - trend score for the half-year - shard 5 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "5"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard6Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-6
+      Description: DiCRA dppd - trend score for the half-year - shard 6 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "6"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  DppdShard7Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: dicra-etl-dppd-7
+      Description: DiCRA dppd - trend score for the half-year - shard 7 of 8
+      # Off until the first run has been checked by hand. This job publishes five
+      # layers for every state and registers them in the catalog as it writes.
+      State: DISABLED
+      # 1 January and 1 July, after the month-end jobs of the day before have
+      # written the last month this run reads.
+      ScheduleExpression: cron(0 12 1 1,7 ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:runTask
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}   # long jobs; a retry would double-run
+        Input: !Sub
+          - |-
+            {
+              "Cluster": "${ClusterArn}",
+              "TaskDefinition": "${TaskDef}",
+              "Count": 1,
+              "LaunchType": "FARGATE",
+              "PlatformVersion": "LATEST",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": [${SubnetJson}],
+                  "SecurityGroups": ["${SgId}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {"Name": "etl", "Environment": [{"Name": "SHARD_INDEX", "Value": "7"}]}
+                ]
+              }
+            }
+          - TaskDef: !Ref DppdTaskDefinition
+            SubnetJson: !Join ['', ['"', !Join ['","', !Ref Subnets], '"']]
+            SgId: !GetAtt TaskSecurityGroup.GroupId
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /dicra/etl/build
+      RetentionInDays: !Ref LogRetentionDays
+
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build-etl-image
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${BuildLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+                Resource: [!GetAtt ConfigBucket.Arn, !Sub '${ConfigBucket.Arn}/build/*']
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt EcrRepository.Arn
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: dicra-etl-image
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      TimeoutInMinutes: 60
+      Source:
+        Type: S3
+        Location: !Sub '${ConfigBucket}/build/source/'
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $REGISTRY
+            build:
+              commands:
+                - docker build -t $REPO_URI:$IMAGE_TAG -t $REPO_URI:latest .
+            post_build:
+              commands:
+                - docker push $REPO_URI:$IMAGE_TAG
+                - docker push $REPO_URI:latest
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true   # docker build
+        EnvironmentVariables:
+          - {Name: REGISTRY, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'}
+          - {Name: REPO_URI, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}'}
+          - {Name: IMAGE_TAG, Value: !Ref ImageTag}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref BuildLogGroup}
+
+  # Builds straight from GitHub on every push to the default branch. deploy.sh
+  # still uses the S3-sourced project above for local iteration.
+  GitHubBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: EnableGitHubCI
+    Properties:
+      Name: dicra-etl-image-ci
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      TimeoutInMinutes: 60
+      Source:
+        Type: GITHUB
+        Location: !Ref SourceRepoUrl
+        GitCloneDepth: 1
+        ReportBuildStatus: true
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $REGISTRY
+                # boundary polygons are not in git; the image does not need them
+            build:
+              commands:
+                - docker build -t $REPO_URI:$CODEBUILD_RESOLVED_SOURCE_VERSION .
+                # Every scheduled job runs :latest, and requirements.txt is
+                # unpinned, so a rebuild can break imports with no code change.
+                # A failure here fails the build and leaves :latest untouched.
+                # ponytail: imports and tools only, it does not run a pipeline.
+                - |
+                  docker run --rm --entrypoint sh $REPO_URI:$CODEBUILD_RESOLVED_SOURCE_VERSION -ec '
+                    python -m compileall -q /app/*.py /app/run_scripts
+                    python -c "from osgeo import gdal; import numpy, rasterio, geopandas, rasterstats, shapely, xarray, rioxarray, ee, geemap, statsmodels"
+                    python /app/docker/period_args.py --selftest
+                    cd /app && python test_zarr_writer.py
+                    gdalwarp --version
+                    tippecanoe --version
+                  '
+                - docker tag $REPO_URI:$CODEBUILD_RESOLVED_SOURCE_VERSION $REPO_URI:latest
+            post_build:
+              commands:
+                # post_build runs even when build failed, so stop here if it did.
+                - test "$CODEBUILD_BUILD_SUCCEEDING" = 1
+                - docker push $REPO_URI:$CODEBUILD_RESOLVED_SOURCE_VERSION
+                - docker push $REPO_URI:latest
+      Triggers:
+        Webhook: true
+        FilterGroups:
+          - - Type: EVENT
+              Pattern: PUSH
+            - Type: HEAD_REF
+              Pattern: !Sub '^refs/heads/${SourceBranch}$'
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REGISTRY, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'}
+          - {Name: REPO_URI, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}'}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref BuildLogGroup}
+
+  # dashboard
+  DashboardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: read-etl-state
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                  - logs:StartLiveTail
+                Resource: '*'
+              - Effect: Allow
+                # DescribeTaskDefinition backs the Parameters column: the schedules
+                # only override SHARD_INDEX, the rest of the launch lives here.
+                Action: [ecs:ListTasks, ecs:DescribeTasks, ecs:RunTask,
+                         ecs:DescribeTaskDefinition]
+                Resource: '*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt TaskRole.Arn, !GetAtt TaskExecutionRole.Arn]
+                Condition: {StringLike: {'iam:PassedToService': ecs-tasks.amazonaws.com}}
+              # UpdateSchedule rewrites the target, which re-passes the scheduler
+              # role, so editing a cron needs PassRole on exactly that role.
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SchedulerRole.Arn
+                Condition: {StringLike: {'iam:PassedToService': scheduler.amazonaws.com}}
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub arn:aws:s3:::${DataBucket}
+              # Read + presign map tiles and previews. Scoped to the data
+              # prefixes: anyone holding the dashboard token can fetch these.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucket}/${DataPrefix}/*
+                  - !Sub arn:aws:s3:::${DataBucket}/${ThiPrefix}/*
+              # the precomputed coverage index
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${ConfigBucket.Arn}/cache/*'
+              # brand SVGs served by the logo endpoint
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${ConfigBucket.Arn}/assets/*'
+              - Effect: Allow
+                Action:
+                  - scheduler:GetSchedule
+                  - scheduler:ListSchedules
+                  - scheduler:UpdateSchedule
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStacks
+                  - codebuild:ListBuildsForProject
+                  - codebuild:BatchGetBuilds
+                Resource: '*'
+
+  DashboardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: dicra-etl-dashboard
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt DashboardRole.Arn
+      Timeout: 120          # a cold coverage scan walks ~116k objects
+      MemorySize: 1024
+      Environment:
+        Variables:
+          LOG_GROUP: !Ref LogGroup
+          BUILD_LOG_GROUP: !Ref BuildLogGroup
+          CLUSTER_ARN: !Ref ClusterArn
+          STACK_NAME: !Ref 'AWS::StackName'
+          BUILD_PROJECT: !Ref BuildProject
+          CONFIG_BUCKET: !Ref ConfigBucket
+          DATA_BUCKET: !Ref DataBucket
+          DATA_PREFIX: !Ref DataPrefix
+          DASHBOARD_TOKEN: !Ref DashboardToken
+          PIPELINES: era5,smap,lst,sentinel5p,sentinel2,firms,thi,dppd
+          SHARD_COUNTS: era5:1,smap:1,lst:8,sentinel5p:8,sentinel2:8,dppd:8
+      Code:
+        # Replaced by infra/deploy.sh with the real handler; CloudFormation only
+        # rewrites this when the literal below changes, so redeploys are safe.
+        ZipFile: |
+          def handler(event, context):
+              return {"statusCode": 503, "body": "dashboard code not uploaded yet"}
+
+  # Lambda Function URLs 403 every caller in this account - anonymous and SigV4
+  # alike - with AuthType NONE and a correct resource policy in place, so the
+  # dashboard is fronted by an HTTP API instead. Target quick-create gives us the
+  # $default route, integration and auto-deployed stage in one resource.
+  # Access is still gated by DashboardToken inside the handler.
+  CoverageIndexSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: dicra-etl-coverage-index
+      Description: Rebuild the S3 coverage index; the scan exceeds API Gateway's 30s cap
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: dashboard
+          Arn: !GetAtt DashboardFunction.Arn
+          Input: '{"action":"reindex"}'
+
+  CoverageIndexPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DashboardFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CoverageIndexSchedule.Arn
+
+  DashboardApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: dicra-etl-dashboard
+      ProtocolType: HTTP
+      Target: !GetAtt DashboardFunction.Arn
+
+  DashboardApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DashboardFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${DashboardApi}/*/*'
+
+Outputs:
+  Dashboard:
+    Description: Ops dashboard base URL - append ?t=<DashboardToken> to open it.
+    Value: !GetAtt DashboardApi.ApiEndpoint
+  ConfigBucketName:
+    Value: !Ref ConfigBucket
+  EcrRepositoryUri:
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${EcrRepository}'
+  BuildProjectName:
+    Value: !Ref BuildProject
+  LogGroupName:
+    Value: !Ref LogGroup
